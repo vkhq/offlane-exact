@@ -1,0 +1,49 @@
+{
+  "kind": "interface",
+  "name": "@fixture/swatch",
+  "version": "1.0.0",
+  "substitute": "implementation",
+  "shapes": {
+    "SwatchReports": {
+      "text": "string",
+      "count": "number",
+      "config": "string"
+    }
+  },
+  "config": {
+    "web": {
+      "apiKey": { "type": "env", "required": "release", "missing": "swatch-key-missing" },
+      "label": "string"
+    },
+    "android": {
+      "apiKey": { "type": "env", "required": "release", "missing": "swatch-key-missing" },
+      "label": "string"
+    },
+    "ios": {
+      "apiKey": { "type": "env", "required": "release", "missing": "swatch-key-missing" },
+      "label": "string"
+    },
+    "macos": {
+      "apiKey": { "type": "env", "required": "release", "missing": "swatch-key-missing" },
+      "label": "string"
+    }
+  },
+  "views": {
+    "swatch-box": {
+      "props": {
+        "tint": { "type": "string", "binds": true },
+        "caption": "option<string>"
+      },
+      "events": ["message"],
+      "displayed": true
+    }
+  },
+  "names": [
+    {
+      "source": "swatchReports",
+      "live": true,
+      "answers": "SwatchReports",
+      "substitute": { "default": { "text": "", "count": 0, "config": "" } }
+    }
+  ]
+}

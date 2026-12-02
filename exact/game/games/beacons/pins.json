@@ -1,0 +1,27 @@
+{
+  "ticks": {
+    "0": "0x2961d75463b1486e",
+    "90": "0xdf2367cf46480dc2"
+  },
+  "saves": {
+    "continuation": "1a5f555eb1ffb135c5bda2889a2fb9001eddcae055282c64da879b26440b8b4a"
+  },
+  "hosts": [
+    "linux",
+    "web"
+  ],
+  "modes": [
+    "0",
+    "1",
+    "fresh-game"
+  ],
+  "profiles": [
+    "gpu-dev"
+  ],
+  "inputs": "ca8672b6a4d53f3914b1076d2b8e4b7f6aa6877318ac174b94c7141d528276c3",
+  "sourceInputs": "7fe6b76c27bf3e8282924020afe5779bb07605dd057d64791727044bab0d2d9a",
+  "game": "beacons",
+  "generated": "bun game/prove.mjs beacons --repin --hosts 'linux,web'",
+  "at": "63e39fa36b61f4f5fbe6d65ac26e28d5cbafd92b",
+  "reason": "a save carries the game's bindings: continuation bytes change; tick hashes unchanged"
+}

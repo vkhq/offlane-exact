@@ -1,0 +1,94 @@
+// The first enabled element under the pointer holds its moves. Every enabled
+// ancestor with a down, up or cancel handler also holds its end. Fix that path
+// before the down runs, as the native hosts do (LLP 1005 §3). Listening on
+// the document lets a held pointer move outside its element without capture
+// retargeting the click. Moves go out at most once a frame, the latest.
+
+// The record: the point from the element's content box in its own CSS px
+// (a scale undone), DOM's button, buttons and pressure, the device and its id, the
+// viewport point (`frame()`'s space, LLP 1094 D11), the modifiers held.
+import { inertAncestor, suppressPointerClick } from './navigation.js';
+import { Portals } from './mount.js';
+export function record(e, ev, lifted = false, button = ev.button ?? -1) {
+  const r = e.getBoundingClientRect(), cs = getComputedStyle(e);
+  const sx = e.offsetWidth ? r.width / e.offsetWidth : 1, sy = e.offsetHeight ? r.height / e.offsetHeight : 1;
+  const left = parseFloat(cs.borderLeftWidth) + parseFloat(cs.paddingLeft), top = parseFloat(cs.borderTopWidth) + parseFloat(cs.paddingTop);
+  const type = ev.pointerType === "pen" || ev.pointerType === "touch" ? ev.pointerType : "mouse";
+  return [(ev.clientX - r.left) / (sx || 1) - left, (ev.clientY - r.top) / (sy || 1) - top,
+    button, lifted ? 0 : ev.buttons, lifted ? 0 : Math.min(1, Math.max(0, ev.pressure || 0)), type, ev.pointerId ?? 1, ev.clientX, ev.clientY, ev.shiftKey, ev.ctrlKey, ev.altKey, ev.metaKey];
+}
+let walking = false;
+export function pointer(e, kind, f) {
+  // A server render has no window and no pointer to observe.
+  if (typeof window === "undefined") return;
+  if (!walking) {
+    walking = true;
+    // Every holder is fixed before any down runs, as the native hosts fix the path: a node a handler further in disables or removes still hears the up.
+    document.addEventListener("pointerdown", ev => { const path = Portals?.path(ev) ?? ev.composedPath(); for (const n of path) n.$pointer?.hold(ev); for (const n of path) n.$pointer?.down(ev); }, true);
+  }
+  let s = e.$pointer;
+  if (!s) {
+    s = e.$pointer = { held: null, owner: false, last: null, move: null, frame: 0, spent: false };
+    const live = () => e.isConnected && !e.closest("[data-exiting]");
+    const flush = () => {
+      const m = s.move; s.move = null;
+      if (m && live()) s.pointermove?.(record(e, m));
+    };
+    // A move goes out in its own event unless one went out since the last animation frame; then the latest goes at
+    // the next frame. Chromium and Firefox deliver moves aligned to frames, so each goes out as it comes.
+    const tick = () => { s.frame = 0; s.spent = s.move !== null; flush(); if (s.spent) s.frame = requestAnimationFrame(tick); };
+    const moved = ev => {
+      s.last = ev; s.move = ev;
+      if (!s.spent) { s.spent = true; flush(); }
+      if (!s.frame) s.frame = requestAnimationFrame(tick);
+    };
+    // While held, its pointer anywhere in the document: the owner's moves,
+    // and every holder's latest point, which a blur's up reports.
+    const held = ev => { if (ev.pointerId !== s.held) return; s.last = ev; if (s.owner && s.pointermove) moved(ev); };
+    // The end: an up or cancel anywhere in the document, or the pointer
+    // leaving it (out of the window, into a frame) or the window losing
+    // focus; never for an element the tree has since removed.
+    const ends = [["pointerup", document], ["pointercancel", document], ["lostpointercapture", document], ["pointerout", document], ["blur", window]];
+    const up = ev => {
+      if (ev.type === "blur" ? ev.target !== window : ev.pointerId !== s.held || (ev.type === "pointerout" && ev.relatedTarget && ev.relatedTarget.localName !== "iframe")) return;
+      if (ev.type === "lostpointercapture") {
+        // A pan may take implicit capture from a child as it begins.
+        if (ev.composedPath().some(n => n.exactPanCapturesFrom === ev.target && n.hasPointerCapture?.(ev.pointerId))) return;
+      }
+      const lifted = ev.type === "pointerup";
+      if (!lifted) suppressPointerClick(s.held);
+      s.held = null; s.downOf = null;
+      for (const [type, target] of ends) target.removeEventListener(type, up, target === document);
+      document.removeEventListener("pointermove", held, true);
+      flush();
+      // Never for a removed element, or one kept only for its exit animation,
+      // nor past a handler further in that stopped this up (`$stopped`, rt.js).
+      if (live() && !ev.$stopped) s[lifted ? "pointerup" : "pointercancel"]?.(record(e, ev.type === "blur" ? s.last : ev, true, lifted ? ev.button : -1), ev);
+    };
+    const enabled = () => live() && !e.matches(":disabled") && !e.hasAttribute("disabled") && !inertAncestor(e);
+    s.hold = ev => {
+      // Any button, as the DOM's (studio diary R22: a secondary click's down; `buttons` says which).
+      if (!ev.isPrimary || s.held !== null || !enabled()) return;
+      // The innermost enabled pointer element holds its moves, as the web
+      // host's does; an ancestor holds only its up.
+      s.owner = !ev.$pointerOwner;
+      if (!s.owner && !s.pointerdown && !s.pointerup && !s.pointercancel) return;
+      ev.$pointerOwner = e;
+      s.held = ev.pointerId; s.last = ev; s.downOf = ev;
+      for (const [type, target] of ends) target.addEventListener(type, up, target === document);
+      document.addEventListener("pointermove", held, true);
+      flush();
+    };
+    // Its down, unless a handler further in removed or disabled it, or
+    // stopped this down: it still holds the up and the moves.
+    s.down = ev => { if (s.downOf === ev && enabled() && !ev.$stopped) s.pointerdown?.(record(e, ev), ev); };
+    // A free pointer over it (no button down, as AppKit sends `mouseMoved`
+    // only then): the innermost element hearing moves takes them.
+    e.addEventListener("pointermove", ev => {
+      if (ev.$pointerMover || !s.pointermove) return;
+      ev.$pointerMover = e;
+      if (s.held === null && ev.buttons === 0 && !e.matches(":disabled") && !e.hasAttribute("disabled") && !inertAncestor(e)) moved(ev);
+    });
+  }
+  s[kind] = f;
+}

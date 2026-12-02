@@ -1,0 +1,1457 @@
+// The agent API on UIKit (LLP 1012; the shared half is `Agent.swift`).
+// Under EXACT_AGENT=1 the driver (`scripts/agent.mjs`) owns this process
+// over a Unix socket named by EXACT_AGENT_SOCKET — a simulator app has no
+// stdin. `layout` reads the views as they sit in the viewport, scroll
+// folded in (the web's getBoundingClientRect); `tap` hit-tests through the
+// window (UIKit's own, placements included) and delivers the press by the
+// responder-chain rule a touch gets — UIKit offers no public touch
+// synthesis, the one declared deviation from LLP 1012's contract — or
+// applies a wheel to the first scroll container up the chain that can take
+// it (the web's chaining rule); `type` puts text through the field's own
+// `insertText`; `screenshot` draws the viewport's hierarchy to PNG, including Metal.
+// `window: true` or a UIKit presentation captures the window, including its alert, action sheet, popover or sheet.
+#if os(iOS) || os(tvOS)
+import UIKit
+
+extension Agent {
+    /// Listen on the simulator socket, wait for foreground eligibility
+    /// (`awaitFront`), then announce `ready` and serve requests until the driver
+    /// hangs up. On a device, connect to the driver while the app is active.
+    /// Route requests to `sessions` by their `session` label.
+    public static func startSocket(ready: [String: Any], sessions: [(String, ExactSession)]) {
+        routes = sessions
+        _ = KeyboardMotion.shared // a press waits out the keyboard's motion (`settleForPress`)
+        // Agent input does not reset UIKit's user-idle timer. Keep an explicitly
+        // driven test launch awake; normal launches never enter this carrier.
+        UIApplication.shared.isIdleTimerDisabled = true
+        // Physical devices have no readable stdin, even with devicectl --console.
+        // Connect outward to this launch's driver, after first pixel. No listener.
+        if let endpoint = ExactEnv.environment["EXACT_AGENT_CONNECT"],
+           let token = ExactEnv.environment["EXACT_AGENT_TOKEN"], !token.isEmpty {
+            let parts = endpoint.split(separator: ":")
+            guard parts.count == 2, let port = UInt16(parts[1]), port > 0 else { return }
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            guard String(parts[0]).withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else { return }
+            var announcement = ready
+            announcement["container"] = NSHomeDirectory()
+            announcement["token"] = token
+            // @ref LLP 1012#summary — only pre-handshake startup retries. UIKit
+            // lifecycle reads and observers stay on the main thread; the worker
+            // waits off-main under one deadline, including inactive time.
+            let startup = AgentSocketStartup(active: UIApplication.shared.applicationState == .active)
+            let notifications = NotificationCenter.default
+            let observers = [
+                notifications.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in startup.setActive(true) },
+                notifications.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in startup.setActive(false) },
+                notifications.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { _ in startup.cancel() },
+            ]
+            Thread {
+                let fd: Int32
+                do { fd = try startup.connect(to: addr) }
+                catch {
+                    DispatchQueue.main.async { observers.forEach(notifications.removeObserver) }
+                    FileHandle.standardError.write(Data("exact: agent startup: \(error)\n".utf8))
+                    return
+                }
+                DispatchQueue.main.async { observers.forEach(notifications.removeObserver) }
+                out = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                reply(announcement)
+                DispatchQueue.main.async { watchForeground() }
+                serve(fd: fd)
+            }.start()
+            return
+        }
+        guard let path = ExactEnv.environment["EXACT_AGENT_SOCKET"] else {
+            FileHandle.standardError.write(Data("exact: EXACT_AGENT=1 needs EXACT_AGENT_SOCKET=<path> on iOS\n".utf8))
+            return
+        }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { FileHandle.standardError.write(Data("exact: socket: \(String(cString: strerror(errno)))\n".utf8)); return }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        let capacity = MemoryLayout.size(ofValue: addr.sun_path)
+        guard bytes.count < capacity else { FileHandle.standardError.write(Data("exact: socket path \(path) is longer than \(capacity - 1) bytes\n".utf8)); return }
+        withUnsafeMutablePointer(to: &addr.sun_path) { p in
+            p.withMemoryRebound(to: UInt8.self, capacity: capacity) { dst in
+                for (i, b) in bytes.enumerated() { dst[i] = b }
+                dst[bytes.count] = 0
+            }
+        }
+        unlink(path)
+        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let bound = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) } }
+        guard bound == 0, listen(fd, 1) == 0 else {
+            FileHandle.standardError.write(Data("exact: \(path): \(String(cString: strerror(errno)))\n".utf8))
+            return
+        }
+        Thread {
+            let client = accept(fd, nil, nil)
+            guard client >= 0 else { FileHandle.standardError.write(Data("exact: accept: \(String(cString: strerror(errno)))\n".utf8)); return }
+            out = FileHandle(fileDescriptor: client, closeOnDealloc: false)
+            awaitFront { sessions.first?.1.presenter.viewport.window }
+            reply(ready)
+            DispatchQueue.main.async { watchForeground() }
+            serve(fd: client)
+        }.start()
+    }
+
+    var presenter: Presenter { session.presenter }
+
+    /// An input that started or met a sheet's presentation or dismissal, or a
+    /// stack's push or pop, returns once UIKit has finished it and Exact has
+    /// followed it, bounded at two seconds (LLP 1035.003 D5, frozen timing), as
+    /// far as the hosts track it (`hostsInTransition`). Unanimated, UIKit still
+    /// takes a few frames of the wall to end one, and a sheet over a sheet is
+    /// presented only once the one under it has finished presenting: a drive's
+    /// next `tap`, a few milliseconds later, found the second sheet's route in
+    /// the tree and not on screen (the Bluesky clone's prompt over its muted
+    /// words sheet). A pop can also end after the call that asked for it
+    /// returns, as More's pop to its list does (LLP 1075.003 §9.16). More's pop
+    /// from a plain tab is not tracked: the plain tab's route stays in it, so
+    /// the navigation reads at rest while More still pops. An alert or action
+    /// sheet is waited for too: a press on one of its buttons is dispatched
+    /// only once UIKit has dismissed it (`dismissConfirmation`), and a
+    /// `clock data` straight after the tap found no press. Platform timing
+    /// leaves this to `clock settle`. Answers whether every host finished.
+    @discardableResult func awaitTransitions(bound: TimeInterval = 2) -> Bool {
+        let deadline = Date(timeIntervalSinceNow: bound)
+        while hostsInTransition {
+            if Date() >= deadline { return false }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
+        return true
+    }
+
+    /// Native transitions and scheduled navigation work that an input waits
+    /// for under frozen timing and that `clock settle` waits for. A scheduled
+    /// sync can follow a UIKit move, continue a yielded projection or retry
+    /// a stack write UIKit declined. A queued sync alone leaves the route
+    /// available for a confirmation to show (`resumeAfterRouteDismissal`).
+    var hostsInTransition: Bool {
+        let navigation = presenter.navigation
+        // UIKit's move of a paired split's search ends by itself, unlike a swipe a finger holds
+        return navigation.inTransition || navigation.syncScheduled || (navigation.holdsAgentTargets && !navigation.hasInteractiveTransition) || presenter.modals.inTransition || presenter.menus.inTransition
+    }
+
+    /// Under platform timing UIKit animates an alert's dismissal, and a
+    /// chosen button's press lands only after it (`dismissConfirmation`):
+    /// the input still returns once it has, bounded at two seconds. Sheets
+    /// and pushes are left to `clock settle` there.
+    @discardableResult func awaitChosenPress(bound: TimeInterval = 2) -> Bool {
+        let deadline = Date(timeIntervalSinceNow: bound)
+        while presenter.menus.choosing {
+            if Date() >= deadline { return false }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
+        return true
+    }
+
+    /// What UIKit knows for `state` (LLP 1035.002 D2): which node holds the
+    /// focus and through which responder, a focus still waiting on a
+    /// presentation; the keyboard's visibility, overlap, top edge and guide
+    /// in the viewport's space, the resize policy, whether a drag is
+    /// dismissing it; the route the root names, UIKit's stack by key, the
+    /// presentation and its close policy, and the transition's phase.
+    func stateSections() -> [String: Any] {
+        let vp = presenter.viewport
+        var focus: [String: Any] = ["logical": NSNull(), "editor": NSNull(), "responder": NSNull(), "pending": NSNull(),
+                                    "native": NSNull(), "events": ResignTrace.events]
+        // A header search edits in UIKit's search field, which stands for the search's node
+        func editor(of node: NodeView) -> UIView? {
+            #if os(iOS)
+            if let search = node.headerSearch { return search.shownField }
+            #endif
+            return node.textArea ?? node.field
+        }
+        let responding = presenter.views.values
+            .filter { $0.isFirstResponder || editor(of: $0)?.isFirstResponder == true }
+            .min { $0.id < $1.id }
+        #if os(iOS)
+        let editing = presenter.editing.flatMap { $0.headerSearch == nil ? $0 : nil }
+        #else
+        let editing = presenter.editing
+        #endif
+        if let node = responding ?? editing {
+            focus["logical"] = Int(node.id)
+            let native = editor(of: node)
+            if native != nil { focus["editor"] = Int(node.id) }
+            focus["responder"] = String(describing: Swift.type(of: native ?? node))
+        }
+        // The native editor UIKit holds as first responder, by its token (`ResignTrace`)
+        if let node = responding, let editor = editor(of: node), editor.isFirstResponder {
+            focus["native"] = ResignTrace.token(editor)
+        }
+        if let pending = presenter.pendingFocusObservation {
+            focus["pending"] = pending
+        }
+        let keyboardContainer = presenter.keyboardContainer
+        let keyboardTop = keyboardContainer.flatMap { presenter.keyboardGuideTop(in: $0) }
+        var keyboard: [String: Any] = ["visible": keyboardTop != nil, "overlap": Agent.r2(presenter.keyboardInset),
+                                       "policy": presenter.keyboardPolicy, "interactive": presenter.interactiveKeyboardDrag]
+        if let top = keyboardTop, let container = keyboardContainer {
+            keyboard["top"] = Agent.r2(vp.convert(CGPoint(x: 0, y: top), from: container).y - vp.pageOrigin.y)
+        }
+        #if !os(tvOS)
+        if let view = presenter.session?.view, view.hasKeyboardGuide { keyboard["guide"] = Agent.r2(view.keyboardLayoutGuide.layoutFrame.minY) }
+        if let window = vp.window, let sample = KeyboardSampleIOS.existing(in: window)?.sample {
+            keyboard["frame"] = AgreementReport.rect(sample.frame)
+            keyboard["visible"] = true
+        }
+        #endif
+        var navigation = presenter.navigation.observation()
+        navigation["presentation"] = presenter.modals.presentation ?? NSNull()
+        navigation["closedby"] = presenter.modals.closedby ?? NSNull()
+        navigation["owners"] = presenter.modals.routes.map { ["route": $0.node.props["navigationKey"] ?? "", "presentation": $0.kind] }
+        navigation["source"] = presenter.modals.routes.last?.node.props["navigationSource"] ?? NSNull()
+        navigation["popover"] = presenter.menus.observation() ?? NSNull()
+        // @ref LLP 1038 D11 — last op, never inferred from route props.
+        navigation["url"] = session.routerOp?["url"] ?? NSNull()
+        // The scene's title as UIKit holds it (LLP 1048.003 D1; the app sets it).
+        let window: [String: Any] = ["title": presenter.session?.view?.window?.windowScene?.title ?? NSNull(), "split": presenter.navigation.splitObservation]
+        // The list pool and the leaves it holds mid-fling (LLP 1068 §6, §5.1).
+        var pool = presenter.pool.observation.merging(presenter.leaves?.observation ?? [:]) { a, _ in a }.merging(presenter.flats.observation) { a, _ in a }
+        pool["native"] = session.natives.observation
+        let kernelState = (try? JSONSerialization.jsonObject(with: Data(session.agent("{\"op\":\"state\"}").utf8))) as? [String: Any]
+        let kernelLayout = kernelState?["kernelLayout"] as? [String: Any] ?? [:]
+        let layout = kernelLayout.merging(["provisional": session.fieldChrome.presentedProvisional]) { _, host in host }
+        return ["layout": layout, "focus": focus, "keyboard": keyboard, "navigation": navigation, "window": window, "pool": pool, "hatches": presenter.elements.observation(presenter.session?.hatchDiagnostics)]
+    }
+
+    /// A view's box in the viewport: the viewport's content space less its
+    /// offset — every enclosing scroll node's offset folded in — with the
+    /// presentation transform applied (UIKit's conversion carries `transform`),
+    /// as the web's `getBoundingClientRect` includes CSS transforms.
+    package func box(_ v: UIView, region: CGRect? = nil) -> CGRect {
+        Self.box(region ?? v.bounds, of: v, viewport: presenter.viewport)
+    }
+
+    static func box(_ bounds: CGRect, of v: UIView, viewport: UIScrollView) -> CGRect {
+        if (v as? NodeView)?.placedAncestor?.placementHidden == true { return .zero }
+        let vp = viewport
+        let o = vp.pageOrigin
+        // Under a child a canvas's surface has placed (LLP 1014 D5): the box
+        // where it is seen, through the placement, not the kernel's frame,
+        // each corner carried out on its own (`drawnRect`).
+        if let n = v as? NodeView, n.placedAncestor?.placement != nil {
+            let r = n.drawnRect(bounds, in: vp)
+            return CGRect(x: r.origin.x - o.x, y: r.origin.y - o.y, width: r.width, height: r.height)
+        }
+        let r = v.convert(bounds, to: vp)
+        return CGRect(x: r.origin.x - o.x, y: r.origin.y - o.y, width: r.width, height: r.height)
+    }
+
+    /// How far `sv`'s offset travels on each axis from one end to the other (LLP 1012 `rx`/`ry`): the ends the wheel
+    /// routes by and `ox`/`oy` measure from, its adjusted insets included, whether or not a wheel or a drag may move it
+    /// that way.
+    static func range(of sv: UIScrollView) -> [String: Any] {
+        let i = sv.adjustedContentInset
+        return ["rx": r2(max(0, sv.contentSize.width + i.left + i.right - sv.bounds.width)),
+                "ry": r2(max(0, sv.contentSize.height + i.top + i.bottom - sv.bounds.height))]
+    }
+
+    /// `v`'s scrollport (LLP 1012 `port`): `sv` less the room UIKit insets its content by (a bar, the keyboard), carried
+    /// out as `v`'s box is, through transforms and a canvas's placement.
+    func port(of v: NodeView, _ sv: UIScrollView) -> [Double] {
+        let f = box(v, region: v.convert(v.scrollPort(sv), from: sv))
+        return [f.minX, f.minY, f.width, f.height].map(Agent.r2)
+    }
+
+
+    /// `layout <node>` (LLP 1035.002 D1): the runner's rows and their sources
+    /// for one node, then what UIKit knows about it — its box in the viewport,
+    /// the window and the screen, the scroll and clip chains above it, whether
+    /// it is hidden, inert, in the viewport or clipped away, and what was
+    /// mounted for it. Observations, never a second model; a stale id is
+    /// refused by name. An inline run's geometry is its fragment union.
+    func layout(_ req: [String: Any]) -> [String: Any] {
+        #if os(iOS) && targetEnvironment(simulator) && EXACT_AGENT
+        if req["simulatorRotation"] as? Bool == true {
+            guard let window = presenter.viewport.window, let scene = window.windowScene else { return [:] }
+            // The inner screen has a division even when fully open. Only active divisions affect app layout.
+            var mask = UIApplication.shared.supportedInterfaceOrientations(for: window)
+            if let route = presenter.orientationLock.supported { mask.formIntersection(route) }
+            var locked = presenter.orientationLock.locked
+            if #available(iOS 26, *) { locked = locked || scene.effectiveGeometry.isInterfaceOrientationLocked }
+            return ["angle": session.view?.simulatorHingeAngle as Any, "orientation": Agent.orientation(scene), "device": UIDevice.current.orientation.rawValue,
+                    "allowed": OrientationLock.named(OrientationLock.bits(mask)), "locked": locked,
+                    "inner": !(ReservedRegions.divisions(of: window) ?? []).isEmpty,
+                    "ready": Agent.frontRefusal(window) == nil && window.rootViewController?.transitionCoordinator == nil]
+        }
+        #endif
+        let bars = drawnBarBoxes()
+        var reply = layout(bars: bars)
+        guard let id = req["id"] as? Int else { return reply }
+        // A flat leaf (FlatLeavesIOS) is a layer in the view it is drawn in: answered as one, its own id kept.
+        let leaf = presenter.textHost(UInt32(id)) == nil ? presenter.flats.leaves[UInt32(id)] : nil
+        let includePlan = req["plan"] as? Bool == true
+        guard let d = session.agent("{\"op\":\"node\",\"id\":\(id),\"plan\":\(includePlan)}").data(using: .utf8),
+              var node = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return ["error": "node #\(id): unreadable"] }
+        if let e = node["error"] { return ["error": e] }
+        if let flat = flatLayout(node) { reply["node"] = flat; return reply }
+        MainActor.assumeIsolated { if let held = HeldState.rows(for: UInt32(id), in: presenter) { node["held"] = held } } // what is held on it (LLP 1122 D8)
+        if let leaf, let parent = presenter.flats.host(of: leaf.id), let frame = presenter.flats.frameInHost(leaf.id) {
+            let b = box(parent, region: frame)
+            node["radii"] = BorderPaint.reduced(BorderPaint.radii(leaf.style, in: CGRect(origin: .zero, size: leaf.frame.size)),
+                                                  in: CGRect(origin: .zero, size: leaf.frame.size)).map { [Double($0.width), Double($0.height)] }
+            node["space"] = ["viewport": ["x": Agent.r2(b.minX), "y": Agent.r2(b.minY), "w": Agent.r2(b.width), "h": Agent.r2(b.height)],
+                             "local": ["w": Agent.r2(leaf.frame.width), "h": Agent.r2(leaf.frame.height)]]
+            node["visible"] = ["hidden": leaf.layer.isHidden || leaf.opacity == 0, "inert": false, "inViewport": b.intersects(presenter.reach(of: parent)), "clipped": b.isEmpty]
+            node["native"] = ["view": "CALayer", "flatLeaf": true, "parent": "#\(parent.id)", "sheet": presenter.modals.active]
+            node["observed"] = ["clock": session.now(), "wall": Date().timeIntervalSince1970 * 1000]
+            reply["node"] = node
+            return reply
+        }
+        // A live node with no view of its own (a button face's svg): its rows, nothing mounted.
+        guard let v = presenter.textHost(UInt32(id)) else { return Self.unmounted(node, into: reply, now: session.now()) }
+        if presenter.menus.ownsConfirmationNode(v) {
+            node["space"] = ["unavailable": "UIAlertAction exposes no public action geometry"]
+            node["native"] = ["presentation": "confirmation"]
+            node["visible"] = ["unavailable": "use the native presentation observation and a window capture"]
+            reply["node"] = node
+            return reply
+        }
+        // A bar's segment is answered where UIKit draws it.
+        if let scope = presenter.navigation.barSegment(v), let window = scope.control.window {
+            func rect(_ r: CGRect) -> [String: Any] { ["x": Agent.r2(r.minX), "y": Agent.r2(r.minY), "w": Agent.r2(r.width), "h": Agent.r2(r.height)] }
+            let vp = presenter.viewport, frame = scope.control.convert(scope.segment, to: window)
+            node["space"] = ["viewport": rect(scope.control.convert(scope.segment, to: vp).offsetBy(dx: -vp.pageOrigin.x, dy: -vp.pageOrigin.y)), "window": rect(frame),
+                             "screen": rect(window.convert(frame, to: window.screen.coordinateSpace)), "local": ["w": Agent.r2(scope.segment.width), "h": Agent.r2(scope.segment.height)],
+                             "capture": ["scale": Agent.r2(window.screen.scale)]]
+            node["visible"] = ["hidden": false, "inert": v.disabled, "inViewport": true, "clipped": false]
+            node["native"] = ["view": "UISegmentedControl segment", "accessibilityLabel": v.accessibleName]
+            node["observed"] = ["clock": session.now(), "wall": Date().timeIntervalSince1970 * 1000]
+            reply["node"] = node
+            return reply
+        }
+        if presenter.swipeActions.ownsAction(UInt32(id)) {
+            let button = presenter.swipeActions.actionView(UInt32(id))
+            func rect(_ r: CGRect) -> [String: Any] { ["x": Agent.r2(r.minX), "y": Agent.r2(r.minY), "w": Agent.r2(r.width), "h": Agent.r2(r.height)] }
+            var space: [String: Any] = ["capture": ["scale": Agent.r2(presenter.viewport.traitCollection.displayScale)]]
+            if let button, let window = button.window {
+                let frame = button.convert(button.bounds, to: window)
+                space["viewport"] = rect(box(button)); space["window"] = rect(frame)
+                space["screen"] = rect(window.convert(frame, to: window.screen.coordinateSpace))
+                space["local"] = ["w": Agent.r2(button.bounds.width), "h": Agent.r2(button.bounds.height)]
+            } else { space["unavailable"] = "native swipe action is not revealed or cannot be uniquely resolved" }
+            node["space"] = space
+            node["visible"] = ["hidden": button == nil, "inert": v.disabled, "inViewport": button != nil]
+            node["native"] = ["view": "UIKit swipe action", "accessibilityLabel": button?.accessibilityLabel ?? "", "geometryAvailable": button != nil, "activationEvents": button?.allControlEvents.rawValue ?? 0]
+            node["observed"] = ["clock": session.now(), "wall": Date().timeIntervalSince1970 * 1000]
+            reply["node"] = node
+            return reply
+        }
+        if presenter.inlineText(UInt32(id)) == nil {
+            node["radii"] = v.effectiveCornerSizes(in: v.bounds).map { [Double($0.width), Double($0.height)] }
+        }
+        let host = v.paragraphOwner
+        // @ref LLP 1043.000 §3 D7 — diagnose actual painted fragments, not a replay.
+        if !host.flowShapes.isEmpty, let paragraph = host.paragraphLayout() {
+            node["flow"] = paragraph.flowFacts
+        }
+        let vp = presenter.viewport
+        let rect = { (r: CGRect) -> [String: Any] in ["x": Agent.r2(r.origin.x), "y": Agent.r2(r.origin.y), "w": Agent.r2(r.width), "h": Agent.r2(r.height)] }
+        let local = presenter.inlineText(UInt32(id)).map { host.inlineBounds($0) ?? .zero } ?? host.bounds
+        let shift = PresentedScrolls(vp).shift(of: host) // a running scroll shows it there (LLP 1012 `layout`)
+        let b = (presenter.inlineFrame(UInt32(id)) ?? box(host, region: local)).offsetBy(dx: shift.x, dy: shift.y)
+        var space: [String: Any] = ["viewport": rect(b), "local": ["w": Agent.r2(local.width), "h": Agent.r2(local.height)],
+                                    "capture": ["scale": Agent.r2(vp.window?.screen.scale ?? vp.traitCollection.displayScale)]]
+        if let baseline = host.firstPaintedBaseline(presenter.inlineText(UInt32(id))) {
+            space["baseline"] = Agent.r2(box(host, region: CGRect(origin: baseline, size: .zero)).minY + shift.y)
+        }
+        if let w = host.window {
+            let inWindow = host.convert(local, to: w)
+            space["window"] = rect(inWindow)
+            space["screen"] = rect(w.convert(inWindow, to: w.screen.coordinateSpace))
+        }
+        node["geometry"] = geometry(host, region: local)
+        if let scroll = host.scroll { node["scrollGeometry"] = Self.scrollGeometry(scroll) }
+        node["space"] = space
+        let visibility = visibility(of: host, region: host.bounds, box: b, hidden: presenter.inlineText(UInt32(id))?.hidden == true)
+        node.merge(visibility.facts) { _, new in new }
+        var native: [String: Any] = ["view": String(describing: Swift.type(of: v)), "sheet": presenter.modals.active]
+        if presenter.inlineText(UInt32(id)) != nil { native["inline"] = true }
+        if let canvas = visibility.canvas { native["canvas"] = "#\(canvas.id)" }
+        if let f = host.field { native["editor"] = String(describing: Swift.type(of: f)); native["firstResponder"] = f.isFirstResponder }
+        #if os(iOS)
+        if let stepper = host.stepperObservation { native["stepper"] = stepper }
+        #endif
+        if let t = host.textArea { native["editor"] = String(describing: Swift.type(of: t)); native["firstResponder"] = t.isFirstResponder }
+        if let m = host.materialKind { native["effect"] = m; if m != "backdrop" { native["material"] = Materials.agentMaterial(m) } }
+        host.glassAgentFields(&native)
+        if presenter.leaves?.isPending(host) == true { native["pending"] = true }
+        // Read the owned bar's geometry independently of its accessibility representation
+        let navigation = presenter.navigation
+        let tabs = navigation.adopts(tablist: host) ? navigation.tabController : nil
+        let projectedBar = presenter.segments.bar(of: host.id)
+        if tabs != nil || projectedBar != nil {
+            let shown = tabs?.shownTabBar ?? RouteGeometry.shownBar(projectedBar)
+            var observation: [String: Any] = ["visible": shown != nil]
+            if let shown { observation["frame"] = rect(box(shown)) }
+            native["tabBar"] = observation
+        }
+        if let bar = navigationBarObservation(of: host) { native["navigationBar"] = bar }
+        if let segment = presenter.segments.observation(host) { native["segmentedControl"] = segment }
+        if let grouped = presenter.groupedLists?.observation(host) { native["groupedList"] = grouped }
+        if let control = presenter.controls.observation(host) { native["control"] = control }
+        if let vc = ViewPresentation.controller(for: host) { native["controller"] = String(describing: Swift.type(of: vc)) }
+        if let key = presenter.navigation.routeKey(containing: host) { native["route"] = key }
+        if let sheet = presenter.modals.coordinateView, host.isDescendant(of: sheet) { native["presentation"] = presenter.modals.presentation == "fullscreen" ? "fullscreen" : "sheet" }
+        if let leaf = host.symbolView {
+            let source = host.imageSource ?? "", name = host.props["symbolName"] ?? ""
+            let points = max(0, host.number("font_size", PageFacts.defaultRootFontSize))
+            let size = leaf.image?.size ?? CGSize(width: points, height: points)
+            var symbol: [String: Any] = ["renderer": String(describing: Swift.type(of: leaf)), "source": source, "name": name, "found": host.symbolFound, "intrinsic": [Agent.r2(size.width), Agent.r2(size.height)], "frame": rect(box(leaf))]
+            if !host.symbolFound { symbol["reason"] = source == "symbol:sf/" || source == "symbol:" ? "empty" : name.isEmpty ? "role" : "os" }
+            native["symbol"] = symbol
+        }
+        if let drawn = bars[UInt32(id)], let window = drawn.view.window {
+            let shift = PresentedScrolls(vp).shift(of: drawn.view)
+            let from = vp.convert(CGPoint.zero, to: window), to = vp.convert(shift, to: window)
+            let frame = drawn.view.convert(drawn.region, to: window).offsetBy(dx: to.x - from.x, dy: to.y - from.y)
+            let viewport = box(drawn.view, region: drawn.region).offsetBy(dx: shift.x, dy: shift.y)
+            node["space"] = ["viewport": rect(viewport), "window": rect(frame),
+                             "screen": rect(window.convert(frame, to: window.screen.coordinateSpace)),
+                             "local": ["w": Agent.r2(drawn.region.width), "h": Agent.r2(drawn.region.height)],
+                             "capture": ["scale": Agent.r2(window.screen.scale)]]
+            let shown = self.visibility(of: drawn.view, region: drawn.region, box: viewport, hidden: drawn.region.isEmpty)
+            node.merge(shown.facts) { _, new in new }
+            if v.disabled || v.inert, var visible = node["visible"] as? [String: Any] {
+                visible["inert"] = true
+                node["visible"] = visible
+            }
+            node.removeValue(forKey: "geometry")
+            node.removeValue(forKey: "radii")
+            native["view"] = drawn.name
+            native["accessibilityLabel"] = drawn.view.accessibilityLabel
+            if let editor = drawn.view as? UITextField { native["firstResponder"] = editor.isFirstResponder }
+        }
+        node["native"] = native
+        node["observed"] = ["clock": session.now(), "wall": Date().timeIntervalSince1970 * 1000]
+        reply["node"] = node
+        return reply
+    }
+
+    func view(_ req: [String: Any]) -> NodeView? {
+        guard let id = req["id"] as? Int else { return nil }
+        return presenter.textHost(UInt32(id))
+    }
+
+    /// `tap {back:true}` (LLP 1116.006 D4): the platform's Back as a person
+    /// takes it — a real share sheet's close (`--touch platform`, Share.swift),
+    /// an open confirmation's or dialog sheet's cancel (a keyboard's Escape,
+    /// a tap outside), else a pushed route's Back button, else the top
+    /// sheet's swipe down. The system's button is no node, so no tap reaches it.
+    func back() -> [String: Any] {
+        if presenter.navigation.holdsAgentTargets { return ["error": "Back is held by a UIKit transition. Run clock settle first."] }
+        #if os(iOS)
+        if session.shareHost.agentBack(session) || session.picker.agentBackDocument() { return backReply(("sheet", "")) }
+        #endif
+        if let cancelled = presenter.menus.agentCancel() { return backReply(("dialog", cancelled ? "" : "the alert is still moving: `clock settle` first")) }
+        if let refused = presenter.dialogs.agentCancel() { return backReply(("dialog", refused)) }
+        if let refused = presenter.navigation.agentBack() { return backReply(("route", refused)) }
+        return backReply(presenter.modals.agentDismiss().map { ("sheet", $0) })
+    }
+
+    /// A named press can reach the front modal and presentations above it, including a lifted popover.
+    func inertDialogTap(_ req: [String: Any]) -> [String: Any]? {
+        let menus = presenter.menus
+        let confirmation = menus.nativeConfirmation.flatMap { menus.openModally($0) == true ? $0 : nil }
+        guard let modal = confirmation ?? presenter.dialogs.topDialog,
+              let id = req["id"] as? Int, let target = view(req) ?? flatBoxForRequest(req)?.host else { return nil }
+        if menus.confirmationShows(target) { return nil }
+        let layer = presenter.openTopLayer
+        if let boundary = layer.modal, layer.frames.contains(where: { $0.0 == modal.id }) {
+            for frame in layer.frames[boundary...] {
+                if let root = presenter.views[frame.0], presenter.logicallyWithin(target, root) { return nil }
+            }
+        } else if presenter.logicallyWithin(target, modal) {
+            // An opening sheet or one being swiped down can still be modal without a frame.
+            return nil
+        }
+        return ["error": "view \(id) is inert under the open modal dialog"]
+    }
+
+    func tap(_ req: [String: Any]) -> [String: Any] {
+        if let phase = req["phase"] as? String, phase == "up" || phase == "cancel" {
+            // A release belongs to the contact that went down. Its original
+            // target may already have moved out of the authored tree.
+            if panContact != nil, let reply = recognizedPan(phase, req) { return reply }
+            if contact != nil, presenter.navigation.holdsAgentTargets {
+                defer { contact = nil; canvasContact = nil; canvasPoint = nil; canvasTime = nil }
+                return canvasTap(["phase": "cancel"]) ?? ["phase": "cancel", "delivery": "recognized"]
+            }
+        }
+        if req["log"] == nil, presenter.navigation.holdsAgentTargets { return ["error": "Tap is held by a UIKit transition. Run clock settle first."] }
+        if req["holdState"] != nil { return holdTap(req) } // a held state (LLP 1122 D8, HeldState.swift)
+        // A drag from another app, through the drop target the drag-in module keeps (LLP 1094.001 D6); tvOS has no drag
+        if req["drop"] != nil || req["dragenter"] != nil || req["dragleave"] != nil {
+            #if os(iOS)
+            guard let drops = presenter.dragIn else { return ["delivery": "unsupported", "reason": "this app links no drops (`drag_in`): no node hears drop, dragenter or dragleave"] }
+            guard let id = req["id"] as? Int, let view = presenter.views[UInt32(id)] else { return ["error": "a drag needs a target"] }
+            return drops.agentDrag(req, over: view)
+            #else
+            return ["delivery": "unsupported", "reason": "tvOS has no drag: no drop, dragenter or dragleave"]
+            #endif
+        }
+        // A header node the app's navigation bar leaves out is not there to
+        // tap, whatever the agent's chrome paints (LLP 1116 D2).
+        if let id = req["id"] as? Int, let node = presenter.views[UInt32(id)], let why = presenter.navigation.unshownByBar()[node.id] {
+            return ["error": "tap #\(id)\(node.props["testId"].map { " [\($0)]" } ?? ""): \(why)"]
+        }
+        if let reply = touchForm(req) { return reply }
+        // One finger at a time: a press while the held contact is down would
+        // nest a second gesture on its pointer, as a second `down` would.
+        if req["phase"] == nil, req["wheel"] == nil, req["hover"] == nil, panContact != nil || contact != nil {
+            return ["error": "a contact is already down; use `tap up` or `tap cancel` first"]
+        }
+        settleForPress()
+        let plainPress = ["wheel", "hover", "contextmenu", "dblclick", "pinch", "x", "y", "phase", "scrollDrag"].allSatisfy { req[$0] == nil }
+        if plainPress, req["at"] == nil, let refusal = inertDialogTap(req) { return refusal }
+        if req["log"] == nil, presenter.navigation.holdsAgentTargets { return ["error": "Tap is held by a UIKit transition. Run clock settle first."] }
+        // Each synthetic contact ends a live press's handoff before it is
+        // delivered, as a real one's touch-down does (PressHandoffIOS).
+        presenter.supersedePress()
+        // A press delivered lets a hold go where it lands (HeldState.swift), never one refused: a host activation
+        // once it took (`delivered`), a finger once its hit is checked (below and `recognizedPan`).
+        let delivered = { [presenter] (reply: [String: Any], at: UIView?) -> [String: Any] in
+            if reply["error"] == nil { MainActor.assumeIsolated { if let node = at as? NodeView { HeldState.input(on: node.id, in: presenter) } else { HeldState.input(at: at) } } }
+            return reply
+        }
+        if req["scrollDrag"] != nil { return scrollDrag(req) }
+        if view(req)?.placedAncestor?.placementHidden == true { return ["error": "placed child is hidden"] }
+        if req["phase"] == nil, req["wheel"] == nil,
+           let node = view(req), presenter.mounts(node), presenter.groupedLists?.draws(node.id) != true,
+           // A swipe action's control sits past its row's edge until a swipe
+           // reveals it; its tap is the action's (below), wherever it sits.
+           !presenter.swipeActions.ownsAction(node.id) {
+            // Judge a segment or bar item at what UIKit draws in its place; `drawnCovered` below judges what covers it
+            var drawn: CGRect?
+            switch drawnPlace(node) {
+            case .failure(let refusal)?: return ["error": "tap #\(node.id): \(refusal.why)"]
+            case .success(let place)?: drawn = box(place.view, region: place.region)
+            case nil: break
+            }
+            guard let point = tapPoint(req, node: node, drawn: drawn) else {
+                return ["error": "tap #\(req["id"] ?? node.id): no visible text fragment; scroll it into view first"]
+            }
+            // To a hundredth of a point, as replies give it: under the agent's `size` the scaled viewport's
+            // conversion leaves a box on its edge a hair outside it (#390). A root tab UIKit's tab bar stands
+            // for has no box of its own: its item's press is `activateChrome`'s.
+            if !presenter.reach(of: node).insetBy(dx: -0.01, dy: -0.01).contains(point), !presenter.navigation.tabBarStands(for: node) {
+                return ["error": "tap #\(node.id): its middle is outside the viewport; scroll it into view first"]
+            }
+        }
+        // (A canvas's down or one-shot press lets a hold go; its hover, wheel or a contact's later phase does not.)
+        if let reply = canvasTap(req) { return req["wheel"] == nil && req["hover"] == nil && (req["phase"] as? String ?? "down") == "down" ? delivered(reply, view(req)) : reply }
+        if req["phase"] == nil, req["wheel"] == nil, req["x"] == nil, req["y"] == nil, req["at"] == nil,
+           let id = req["id"] as? UInt32, let run = presenter.inlineText(id), let node = presenter.textHost(id) {
+            guard node.window != nil, !node.inert, !(req["contextmenu"] as? Bool == true ? node.formDisabled : node.disabled), !run.hidden else { return ["error": "inline node #\(id) is unavailable"] }
+            if req["hover"] as? Bool == true {
+                presenter.hoverInline(run.handlers.contains("hover") ? id : nil)
+                return ["tapped": Int(id), "hover": true]
+            }
+            if req["contextmenu"] == nil, req["dblclick"] == nil, node.activateInline(id) { return delivered(["tapped": Int(id), "delivery": "host-activation", "native": "inline-text"], node) }
+        }
+
+        #if os(iOS)
+        if let reply = titleContext(req) { return delivered(reply, view(req)) }
+        #endif
+
+        // A held contact (LLP 1035.003 D1) needs a touch that stays down
+        // across requests, which XCTest's touches do not (LLP 1080.000 P3):
+        // the iOS carrier says so rather than activating a node and calling it
+        // a finger (D3) — except on a `pan` node, where it delivers the
+        // recognized pan (`AgentPanIOS.swift`, LLP 1057 §10.6).
+        if let phase = req["phase"] as? String {
+            if let reply = recognizedPan(phase, req) { return reply }
+            return ["phase": phase, "delivery": "unsupported", "reason": "no held contact across requests on iOS (LLP 1080.000 P3)"]
+        }
+        let dismissFlat = flatBoxForRequest(req)
+        // Light-dismiss before resolving the tap's press.
+        if let id = req["id"] as? Int, let node = presenter.views[UInt32(id)] ?? dismissFlat?.host,
+           req["wheel"] == nil, req["hover"] == nil, req["contextmenu"] == nil, req["dblclick"] == nil {
+            let landing = dismissFlat.flatMap { flat in
+                tapPoint(req, node: node, drawn: box(flat.host.container, region: flat.rect))
+                    .flatMap { node.window?.hitTest(windowPoint($0), with: nil) }
+            } ?? tapLanding(req, node: node)
+            presenter.menus.agentTap(node, landing: landing)
+        }
+        if let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
+           req["wheel"] == nil, req["hover"] == nil, req["contextmenu"] == nil, req["dblclick"] == nil,
+           let activated = presenter.menus.activate(node) {
+            return activated ? delivered(["tapped": id, "delivery": "host-activation", "native": "confirmation"], node)
+                : ["error": "confirmation #\(id) is unavailable, transitioning, or its source is no longer active; `clock settle` first waits out a push or sheet still moving"]
+        }
+        if let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
+           req["wheel"] == nil, req["hover"] == nil, req["contextmenu"] == nil, req["dblclick"] == nil,
+           let reply = presenter.groupedLists?.activate(node, before: { nativePointer(node, request: req, at: $0) }) {
+            return delivered(reply, node)
+        }
+        if let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
+           req["wheel"] == nil, req["hover"] == nil, req["contextmenu"] == nil, req["dblclick"] == nil,
+           tapHitsControl(node, request: req),
+           let activated = presenter.controls.activate(node, before: { nativePointer(node, request: req, at: $0) }) {
+            if var unsupported = presenter.controls.family.unopened(node) {
+                unsupported["reason"] = (unsupported["reason"] as? String ?? "") + "; an iOS simulator can use --touch platform for a real touch"
+                return unsupported
+            }
+            return activated ? delivered(["tapped": id, "delivery": "host-activation", "native": "control"], node)
+                : ["error": "control #\(id) is disabled, inert or not shown"]
+        }
+        if let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
+           req["wheel"] == nil, req["hover"] == nil, req["contextmenu"] == nil, req["dblclick"] == nil,
+           let why = drawnCovered(node, request: req) {
+            return ["error": "tap #\(id): \(why)"]
+        }
+        if let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
+           req["wheel"] == nil, req["hover"] == nil, req["contextmenu"] == nil, req["dblclick"] == nil,
+           let activated = presenter.segments.activate(node, before: { nativePointer(node, request: req, at: $0) }) {
+            return activated ? delivered(["tapped": id, "delivery": "host-activation", "native": "segmented-control"], node)
+                : ["error": "native segment #\(id) is unavailable"]
+        }
+        if let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
+           req["wheel"] == nil, req["hover"] == nil, req["contextmenu"] == nil, req["dblclick"] == nil,
+           let reply = presenter.navigation.activateChrome(node, before: { nativePointer(node, request: req, at: $0) }) {
+            return delivered(reply, node)
+        }
+        if let id = req["id"] as? Int, presenter.swipeActions.ownsAction(UInt32(id)),
+           req["wheel"] == nil, req["hover"] == nil, req["contextmenu"] == nil, req["dblclick"] == nil {
+            guard let button = presenter.swipeActions.actionView(UInt32(id)), let window = button.window,
+                  let source = presenter.views[UInt32(id)], !source.disabled else {
+                // Not revealed: the action as assistive technology performs
+                // it, as the web's tap scrolls the row to it (splitter rough
+                // 12). A real swipe is `tap <row> drag …` (`--touch platform`).
+                if presenter.views[UInt32(id)]?.disabled == false, presenter.swipeActions.perform(UInt32(id), before: {
+                    guard let source = presenter.views[UInt32(id)] else { return false }
+                    return nativePointer(source, request: req)
+                }) == true {
+                    return delivered(["tapped": id, "pressed": id, "delivery": "host-activation", "native": "swipe-action", "revealed": false], presenter.views[UInt32(id)])
+                }
+                return ["error": "native swipe action #\(id) is not offered: disabled, hidden or inert, or its name is not unique"]
+            }
+            let b = box(button), point = button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: window)
+            guard let hit = window.hitTest(point, with: nil), hit === button || hit.isDescendant(of: button) else { return ["error": "native swipe action #\(id) is occluded"] }
+            let event: UIControl.Event = button.allControlEvents.contains(.primaryActionTriggered) ? .primaryActionTriggered : .touchUpInside
+            guard nativePointer(source, request: req, at: point) else { return ["error": "swipe action #\(id) changed during pointer handlers"] }
+            button.sendActions(for: event)
+            return delivered(["tapped": id, "at": [Agent.r2(b.midX), Agent.r2(b.midY)], "delivery": "host-activation", "native": "swipe-action"], source)
+        }
+        // A wheel on what a grouped list draws scrolls that list, even when
+        // the node is a custom row's view its cell's reuse took off screen.
+        if let wheel = req["wheel"] as? [Double], wheel.count == 2, wheel.allSatisfy(\.isFinite),
+           let id = req["id"] as? Int, let list = presenter.groupedLists?.scroller(for: UInt32(id)), presenter.views[UInt32(id)]?.window == nil {
+            Agent.scroll(from: list, dx: CGFloat(wheel[0]), dy: CGFloat(wheel[1]))
+            return ["tapped": id, "wheel": wheel]
+        }
+        let flat = flatBoxForRequest(req)
+        guard let v = view(req) ?? flat?.host, let win = v.window else { return miss(req) }
+        // A plain press: `at` is a point in the target, the press whatever a
+        // finger there reaches; without one, the target's own press
+        // (`AgentAddressedTap.swift`).
+        let plain = plainPress && v.kind != "iframe"
+        // The target's box as it is seen now, or the refusal.
+        func aimed() -> (box: CGRect, refusal: [String: Any]?) {
+            var b = flat.map { box($0.host.container, region: $0.rect) } ?? v.tapBox(box(v))
+            let flatBounds = flat == nil ? nil : b
+            // A run is touched on a fragment it paints (the web's driver taps
+            // the span's), not at its paragraph's middle.
+            if ["at", "x", "y"].allSatisfy({ req[$0] == nil }), (req["id"] as? Int).map({ presenter.inlineText(UInt32($0)) != nil }) == true,
+               let q = tapPoint(req, node: v) { b = CGRect(origin: q, size: .zero) }
+            // A long press or a double tap at a point too: where its word is (LLP 1115.000 D11.6).
+            if req["x"] != nil || req["y"] != nil || req["at"] != nil && (plain || req["contextmenu"] as? Bool == true || req["dblclick"] as? Bool == true) {
+                if req["at"] != nil {
+                    guard let at = req["at"] as? [Double], at.count == 2, at.allSatisfy(\.isFinite) else { return (b, ["error": "tap at needs two finite numbers"]) }
+                }
+                guard let point = tapPoint(req, node: v, drawn: flatBounds), point.x.isFinite, point.y.isFinite else { return (b, ["error": "tap needs finite coordinates"]) }
+                let whole = flatBounds ?? box(v)
+                guard whole.contains(point) else { return (b, ["error": "tap #\(v.id) at: (\(Agent.r2(point.x - whole.minX)), \(Agent.r2(point.y - whole.minY))) is outside its \(Agent.r2(whole.width))×\(Agent.r2(whole.height)) box"]) }
+                b = CGRect(x: point.x, y: point.y, width: 0, height: 0)
+            }
+            return (b, nil)
+        }
+        var aim = aimed()
+        if let refusal = aim.refusal { return refusal }
+        var b = aim.box
+        // The middle of the box as seen — through a surface's placement when
+        // there is one (LLP 1014 D5) — as a point in the window.
+        let vp = presenter.viewport
+        let window = { (q: CGPoint) in vp.convert(CGPoint(x: q.x + vp.pageOrigin.x, y: q.y + vp.pageOrigin.y), to: nil) }
+        var p = window(CGPoint(x: b.midX, y: b.midY))
+        var at = [Agent.r2(b.midX), Agent.r2(b.midY)]
+        // The wait runs the run loop, and what was pending there may move the
+        // target (a bar settling in a container the app took): it is aimed at
+        // again where it is after the wait, not where it was before it.
+        if req["wheel"] == nil, req["hover"] == nil, awaitAppOverlay(at: p, in: win) {
+            aim = aimed()
+            if let refusal = aim.refusal { return refusal }
+            b = aim.box
+            p = window(CGPoint(x: b.midX, y: b.midY))
+            at = [Agent.r2(b.midX), Agent.r2(b.midY)]
+        }
+        let seen = win.hitTest(p, with: nil)
+        // A finger lands only where the target is seen (LLP 1035.003: action
+        // dispatch is never substituted for a contact), so a press, a menu or
+        // a double click is refused, having changed nothing, when the software
+        // keyboard or another view is over it. Off-viewport targets must be
+        // scrolled into view first, as on the web carrier.
+        if req["wheel"] == nil, let why = offscreen(v, box: b, hit: seen) {
+            return ["error": "tap #\(v.id): \(why)"]
+        }
+        var hit = seen ?? v
+        if req["wheel"] == nil, req["hover"] == nil,
+           let why = obscured(v, at: p, hit: hit) ?? flat.flatMap({ flatObscured($0, at: p, hit: hit) }) {
+            return ["error": "tap #\(v.id) at (\(at[0]), \(at[1])): \(why)"]
+        }
+        // Named, it presses what it names: its own press, never a control
+        // inside it that its middle happens to reach.
+        var avoided: PressReach?
+        if let flat, plain, req["at"] == nil, let refusal = flatAddressed(flat, at: p, in: win) { return refusal }
+        if flat == nil, plain, req["at"] == nil, (req["id"] as? Int).map({ presenter.inlineText(UInt32($0)) == nil }) == true {
+            switch addressedPoint(v, box: b, in: win) {
+            case .refused(let refusal): return refusal.reply
+            case .at(let q, let middle):
+                if let middle {
+                    avoided = middle
+                    p = window(q); at = [Agent.r2(q.x), Agent.r2(q.y)]
+                    hit = win.hitTest(p, with: nil) ?? v
+                }
+            }
+        }
+        if req["contextmenu"] as? Bool == true || req["dblclick"] as? Bool == true {
+            let event = req["contextmenu"] as? Bool == true ? "contextmenu" : "dblclick"
+            // Selectable text (LLP 1115.000 D11.6): a double tap, and a long
+            // press no enclosing context menu takes, select the word
+            // there. UIKit synthesizes neither, so the selection is the
+            // recognized one; a long press's stops there, as a finger's does.
+            var selection: [String: Any]?
+            #if os(iOS)
+            if event == "contextmenu", let target = hit as? NodeView,
+               presenter.menus.eligible(target, contextMenu: true),
+               let run = target.inlineContextTarget(at: target.convert(p, from: nil)) {
+                let handled = run.handlers.contains("contextmenu")
+                if handled { target.deliverContext(at: target.convert(p, from: nil), inline: run.id) }
+                let opened = presenter.menus.agentContext(target, inline: run.id)
+                if handled || opened {
+                    MainActor.assumeIsolated { HeldState.input(at: hit) }
+                    return ["tapped": Int(run.id), "event": event, "injected": true, "at": at]
+                }
+            }
+            // A finger's double tap (`dblclick touch`) on a zoomable scroller zooms where no authored `dblclick` takes it.
+            if event == "dblclick", req["touch"] as? Bool == true, let zoomed = NodeView.zoomDoubleTap(hit, at: p) {
+                return ["tapped": Int(zoomed.id), "dblclick": "touch", "delivery": "recognized", "scrollZoom": Double(zoomed.scroll?.zoomScale ?? 1), "at": at]
+            }
+            selection = presenter.textSelection.agentSelect(hit, at: p, event: event)
+            #endif
+            // Delivered (a handler heard it, or it selected): a long press or a double tap lets a hold where it landed go (HeldState.swift).
+            let landed = { MainActor.assumeIsolated { HeldState.input(at: hit) } }
+            if let selection, event == "contextmenu" { landed(); return ["tapped": Int((hit as? NodeView)?.id ?? v.id), "event": event, "delivery": "recognized", "selection": selection, "at": at] }
+            var next: UIView? = hit
+            while let node = next {
+                // A context menu's popover (LLP 1021 §5.1) answers it too: the
+                // node's own action first, then the popover opens painted.
+                if let target = node as? NodeView, !(event == "contextmenu" ? target.formDisabled : target.disabled), target.handlers.contains(event)
+                    || (event == "contextmenu" && target.props["contextPopover"]?.isEmpty == false) {
+                    if event == "contextmenu" {
+                        let handled = target.handlers.contains(event)
+                        if handled { presenter.contextmenu(target.id) }
+                        // A node with only a popover that cannot open it is not the target.
+                        // One behind a modal hears it, but its popover would open inert.
+                        if target.inert || !presenter.menus.agentContext(target), !handled { next = presenter.pressParent(of: node); continue }
+                    } else { presenter.dblclick(target.id) }
+                    landed()
+                    return ["tapped": Int(target.id), "event": event, "injected": true, "at": at].merging(selection.map { ["selection": $0] } ?? [:]) { a, _ in a }
+                }
+                // What a finger reaches, out of a sheet or a lifted popover too (`MountRelay`)
+                next = presenter.pressParent(of: node)
+            }
+            if let selection { landed(); return ["tapped": Int((hit as? NodeView)?.id ?? v.id), "event": event, "delivery": "recognized", "selection": selection, "at": at] }
+            return ["error": "no \(event) handler at view \(v.id)"]
+        }
+        if let scale = req["pinch"] as? Double {
+            // UIKit synthesizes no pinch: the recognized scale (LLP 1057.001 §5).
+            var next: UIView? = v
+            while let view = next, !((view as? NodeView).map { presenter.drags.transformClip($0.id) != nil || $0.extras?.zoom != nil } ?? false) { next = view.superview }
+            if let port = next as? NodeView, port.extras?.zoom != nil {
+                let focal = (req["at"] as? [Double]).flatMap { $0.count == 2 ? v.convert(CGPoint(x: $0[0], y: $0[1]), to: nil) : nil } ?? p
+                return delivered(port.recognizedZoomPinch(scale, focal: focal).merging(["at": at]) { a, _ in a }, hit)
+            }
+            guard let handle = next as? NodeView, let clipID = presenter.drags.transformClip(handle.id), let clip = presenter.views[clipID] else {
+                return ["error": "no photo binding (transformDragFor) at view \(v.id)"]
+            }
+            let offset = (req["at"] as? [Double]).map { CGPoint(x: $0[0], y: $0[1]) } ?? CGPoint(x: handle.bounds.midX, y: handle.bounds.midY)
+            let point = handle.convert(offset, to: clip)
+            if let error = DragLink.installed?.recognizedPinch(handle, scale: scale, focal: CGPoint(x: point.x - clip.bounds.midX, y: point.y - clip.bounds.midY)) { return ["error": error] }
+            return delivered(["tapped": Int(handle.id), "pinch": scale, "at": at, "delivery": "recognized"], hit)
+        }
+        if req["hover"] as? Bool == true {
+            // The pointer onto the target: the node with a hover handler at
+            // the hit point enters, whatever was hovered leaves (UIKit
+            // offers no pointer synthesis; a real one is the hover recognizer).
+            var n: UIView? = hit
+            while let cur = n, !((cur as? NodeView)?.handlers.contains("hover") ?? false) { n = cur.superview }
+            if let node = n as? NodeView { presenter.hover(node, true) } else if let h = presenter.hovered { presenter.hover(h, false) }
+            return ["tapped": Int(v.id), "hover": true, "at": at]
+        }
+        if let wheel = req["wheel"] as? [Double], wheel.count == 2 {
+            // The web's sign (a positive dy scrolls down), points.
+            guard wheel.allSatisfy(\.isFinite) else { return ["error": "wheel deltas must be finite"] }
+            // A native standard row has no visible authored hit. Custom
+            // rows keep their real nested scroll containers in the hit path.
+            let projected = presenter.groupedLists?.draws(v.id) == true ? presenter.groupedLists?.scroller(for: v.id) : nil
+            Agent.scroll(from: projected ?? hit, dx: CGFloat(wheel[0]), dy: CGFloat(wheel[1]))
+            if ExactEnv.agentFreezes { presenter.settlePump() }
+            return ["tapped": Int(v.id), "wheel": wheel, "at": at]
+        }
+        if v.kind == "iframe" { return delivered(session.webviews.tap(v, request: req, at: at), hit) }
+        #if os(iOS)
+        // A finger on a number input's stepper steps it (LLP 1116.007 D4).
+        if plain, let text = hit as? NodeView, presenter.textSelection.hasSelection(in: text) {
+            presenter.textSelection.clear()
+            return delivered(["tapped": Int(text.id), "at": at, "selection": "cleared"], hit)
+        }
+        if plain, let surface = hit as? any SharedSelectionSurface, let owner = surface.owner,
+           presenter.textSelection.owns(surface) {
+            presenter.textSelection.clear()
+            return delivered(["tapped": Int(owner.id), "at": at, "selection": "cleared"], hit)
+        }
+        if plain, presenter.textSelection.hasActiveSelection, !presenter.textSelection.owns(hit) {
+            presenter.textSelection.clear()
+        }
+        if plain, req["at"] != nil, let stepped = steppedTap(v, hit: hit, at: p, tapped: at) { return delivered(stepped, hit) }
+        #endif
+        // What the finger reaches, taken where it lands (`fingerReach`):
+        // what the pointer events below do to the tree never sends the press
+        // elsewhere, as a real contact keeps its target.
+        var reach = fingerReach(hit, at: p)
+        // A finger's `pointerdown` as it lands and `pointerup` as it lifts,
+        // before what the lift does (DOM's order), as `PointerRecognizer`
+        // hears a real touch before the node does; a held contact's lift
+        // sends its own (`fingerPhase`).
+        let fingers = Agent.fingerPath(from: hit)
+        // On a module's own view, what Contract hears of a finger (a press,
+        // a pointer listener) is delivered; with nothing to hear it, refused.
+        let unreached = plain && reach.action == nil ? moduleTouch(hit) : nil
+        if let why = unreached, fingers.isEmpty { return ["error": "unsupported: tap #\(v.id) at (\(at[0]), \(at[1])) \(why)"] }
+        // An iPad's hardware keys held through the tap (gallery F20).
+        let held = Agent.heldPrefix(req)
+        MainActor.assumeIsolated { HeldState.input(at: hit) } // the finger lands where its hit was checked: a held node there lets go (HeldState.swift)
+        fingerPointer(.down, fingers, at: p, held: held)
+        reach.rearm(presenter)
+        fingerPointer(.up, fingers, at: p, held: held)
+        let tapped = flat == nil ? Int(v.id) : req["id"] as? Int ?? Int(v.id)
+        var reply: [String: Any] = ["tapped": tapped, "at": at].merging(lift(reach, at: p, held: held)) { a, _ in a }
+        // Its middle reaches a control inside it: the tap landed beside it.
+        if let avoided { reply["avoided"] = ["middle": [Agent.r2(b.midX), Agent.r2(b.midY)], "pressing": avoided.pressing ?? NSNull(), "what": avoided.described] as [String: Any] }
+        if let why = unreached { reply["unreached"] = "Contract's pointer listeners heard it, but it \(why)" }
+        return reply
+    }
+
+    /// At a point, the view a finger there lands on, as `PopoverTouch` sees it; nil without one.
+    func tapLanding(_ req: [String: Any], node: NodeView) -> UIView? {
+        guard ["at", "x", "y"].contains(where: { req[$0] != nil }), let point = tapPoint(req, node: node),
+              point.x.isFinite, point.y.isFinite else { return nil }
+        return node.window?.hitTest(windowPoint(point), with: nil)
+    }
+
+    /// A control's padding follows the ordinary press path when a point is given.
+    private func tapHitsControl(_ node: NodeView, request: [String: Any]) -> Bool {
+        if ["at", "x", "y"].allSatisfy({ request[$0] == nil }) { return true }
+        if request["at"] != nil {
+            guard let at = request["at"] as? [Double], at.count == 2, at.allSatisfy(\.isFinite) else { return false }
+        }
+        guard let control = presenter.controls.controls[node.id], let point = tapPoint(request, node: node),
+              box(node).contains(point), let hit = node.window?.hitTest(windowPoint(point), with: nil) else { return false }
+        return hit === control || hit.isDescendant(of: control)
+    }
+
+    /// What a finger at `p` (in the window) reaches, as `touchesEnded`
+    /// resolves it (`AgentAddressedTap.swift`), nil where it would not land
+    /// on `v` (covered, under the keyboard): an SVG
+    /// element, an inline run or link, a canvas, a native control, else the
+    /// nearest node from the hit one up that takes a press — or a disabled
+    /// one on the way, which stops it.
+    func pressReach(_ v: NodeView, at p: CGPoint, in win: UIWindow) -> PressReach? {
+        guard let hit = win.hitTest(p, with: nil), obscured(v, at: p, hit: hit) == nil else { return nil }
+        return pressReach(from: hit, at: p)
+    }
+
+    func pressReach(from hit: UIView, at p: CGPoint) -> PressReach {
+        // A grouped list's cell: every cell is in the list's node, so its row
+        // (LLP 1084) is what a finger there selects, or its switch or detail
+        // button is what it presses (`TouchLog.landing`'s projection).
+        // A custom row's own views are carried into its cell and take the
+        // ordinary path (GroupedListIOS `list(drawing:)`): a node of theirs
+        // under the finger is inside the cell too, and is no projection.
+        if let projected = GroupedListsLink.part?(hit), let row = projected["row"] as? Int, let list = Agent.enclosing(hit).first,
+           GroupedListsLink.part?(list) == nil {
+            let part = projected["part"] as? String ?? "cell"
+            return .part(list, part == "cell" ? "row #\(row)" : "the \(part) of row #\(row)", UInt32(row))
+        }
+        var at: UIView? = hit, node: NodeView?
+        while let cur = at {
+            if let n = cur as? NodeView { node = n; break }
+            // A native button's control stands for its node (LLP 1069.011 D4);
+            // any other enabled control, or a text editor, takes the touch itself.
+            if let button = cur as? NativeButtonIOS, let owner = button.owner { node = owner; break }
+            // tvOS has no editable text view (`isEditable` is unavailable there).
+            #if os(tvOS)
+            let takes = (cur as? UIControl)?.isEnabled == true
+            #else
+            let takes = (cur as? UIControl)?.isEnabled == true || (cur as? UITextView)?.isEditable == true
+            #endif
+            if takes, let n = Agent.enclosing(cur).first {
+                if n.takesPress { node = n; break }
+                return .control(n)
+            }
+            at = cur.superview
+        }
+        guard let node, !node.inert else { return .nothing }
+        let local = node.local(p)
+        if node.kind == "svg", let element = presenter.svg?.target(node.id, at: local) { return .part(node, "SVG element #\(element)", element) }
+        if let run = node.inlineActivationTarget(at: local) { return .part(node, "inline run #\(run.id)", run.id) }
+        if let href = node.inlineLink(at: local) { return .part(node, "the link \(href)", nil) }
+        if session.canvases.wantsInput(node.id), !node.isSurfaceControl { return .canvas(node) }
+        var up: UIView? = node, declared = false
+        while let cur = up {
+            if let n = cur as? NodeView {
+                // Past a declaration, inertness is the shown tree's (LLP 1013.002 D1).
+                if n.disabled || !declared && n.authoredInert { return .blocked(n) }
+                let box = presenter.pressBox(of: n, from: node)
+                if n.takesPress(bubbled: box !== n) {
+                    let inside = (box as? NodeView)?.pressInside(at: p) ?? box.bounds.contains(box.convert(p, from: nil))
+                    return inside ? .node(n) : .nothing
+                }
+            }
+            declared = declared || presenter.declaredParent(of: cur) != nil
+            up = presenter.pressParent(of: cur)
+        }
+        return .nothing
+    }
+
+    /// A plain tap's point for `v` (`AgentAddressedTap.swift`): `b` is its
+    /// box in the viewport, the answer a point there, or the refusal.
+    func addressedPoint(_ v: NodeView, box b: CGRect, in win: UIWindow) -> AddressedAim {
+        if let native = nativeControlPoint(v, box: b, in: win) { return native }
+        let vp = presenter.viewport
+        let seen = b.intersection(presenter.reach(of: v))
+        let window = { (q: CGPoint) in vp.convert(CGPoint(x: q.x + vp.pageOrigin.x, y: q.y + vp.pageOrigin.y), to: nil) }
+        return Agent.addressedAim(v, middle: CGPoint(x: b.midX, y: b.midY), area: seen) { q in
+            pressReach(v, at: window(q), in: win)
+        }
+    }
+
+    /// Why `v`'s middle is not on screen for a finger, or nil: off the
+    /// viewport it scrolls in, or off the window.
+    func offscreen(_ v: NodeView, box b: CGRect, hit: UIView?) -> String? {
+        let vp = presenter.viewport
+        if presenter.mounts(v), !presenter.reach(of: v).contains(CGPoint(x: b.midX, y: b.midY)) {
+            return "its middle is outside the \(Agent.r2(vp.pageSize.width))×\(Agent.r2(vp.pageSize.height)) viewport; a finger would scroll it into view first"
+        }
+        return hit == nil ? "its middle is off the window" : nil
+    }
+
+    /// Why a finger at the middle of `v` (`p`, in the window) would land on
+    /// something else, or nil: the software keyboard is a window of its own,
+    /// which the app's hit test never sees; any other view is named. A node
+    /// ancestor taking the touch is how a finger reaches a node that takes
+    /// none itself. `v` may be a native view standing for a node (a
+    /// grouped list's cell or accessory).
+    func obscured(_ v: UIView, at p: CGPoint, hit: UIView, barItem: Bool = false, request: [String: Any] = [:]) -> String? {
+        let location = ["at", "x", "y"].contains { request[$0] != nil } ? "the requested point" : "its middle"
+        if let container = presenter.keyboardContainer, !KeysCover.takes(hit, at: p),
+           let top = presenter.keyboardGuideTop(in: container), p.y >= container.convert(CGPoint(x: 0, y: top), to: nil).y {
+            return "\(location) is under the software keyboard; dismiss it or scroll the target above it first (state shows keyboard.top)"
+        }
+        if barItem { return Self.barItemReceives(hit, in: v) ? nil : Agent.covers(hit, at: location) }
+        // A child lifted over the tab container is still the target's (LLP 1083.000 D4)
+        let inside = sequence(first: hit, next: { self.presenter.layoutParent(of: $0) }).contains { $0 === v }
+        if hit === v || inside || (hit is NodeView && v.isDescendant(of: hit)) { return nil }
+        if presenter.flightHost.hasFlyingAncestor(v) {
+            return "it is in an active sharedElement flight (flight views take no touches until they land; run `clock settle` first)"
+        }
+        return Agent.covers(hit, at: location)
+    }
+
+    /// What is over a target, named: a node by its id; another view by its
+    /// class and the node holding it. The app's own native view (a module's
+    /// splash) may be animating away on the wall clock, which the agent's
+    /// clock does not move.
+    static func covers(_ hit: UIView, at location: String = "its middle") -> String {
+        if let node = hit as? NodeView { return "node #\(node.id) covers \(location)" }
+        var up = hit.superview
+        while let u = up, !(u is NodeView) { up = u.superview }
+        let cls: AnyClass = Swift.type(of: hit), name = String(describing: cls)
+        let held = (up as? NodeView).map { "\(name), in node #\($0.id)," } ?? name
+        // build.mjs compiles an app's native modules as one Swift module of this name.
+        let own = String(reflecting: cls).hasPrefix("ExactAppModules.") || appOverlay(hit)
+        return "\(held) covers \(location)" + (own ? "; it is the app's own view, on the wall's time: a tap waits up to 3 s while one over its point moves, `clock settle` up to 1.5 s for its UIView.animate, `clock +N real` lets a display link's motion run, and one drawn from the module's `frames` or `after` follows `clock +N`" : "")
+    }
+
+    /// Why the agent's press would not do what a finger on `hit` does, or
+    /// nil: `hit` is a native module's own view, whose controls, gesture
+    /// recognizers and `touchesBegan` only a real touch drives (UIKit has no
+    /// public touch synthesis). A responder in it is focused by the press
+    /// (`lift`), as a finger focuses it.
+    func moduleTouch(_ hit: UIView) -> String? {
+        var at: UIView? = hit
+        while let cur = at, !(cur is NodeView) {
+            if cur.canBecomeFirstResponder { return nil }
+            at = cur.superview
+        }
+        guard at !== hit, let node = at as? NodeView, node.kind == "native" else { return nil }
+        return "lands on the app's own native view (\(String(describing: Swift.type(of: hit))), in node #\(node.id)), whose controls and gesture recognizers only a real touch drives: drive it with `--touch platform` on a simulator"
+    }
+
+    /// The web's rule for a phase-less wheel tick (LLP 1070 G2, Chrome's,
+    /// measured in its §2): from the hit view up, the first scroll container
+    /// that can take any of the tick's components takes the ones it can, and
+    /// the rest is dropped; none other moves. One that can take none passes
+    /// it on (`overscroll-behavior: auto`), unless the tick's axis is
+    /// `contain` or `none` there, which keeps it. Whole points, bounded.
+    /// The one taking it is left as a person's scroll by that much leaves it
+    /// (`rest`).
+    static func scroll(from hit: UIView, dx: CGFloat, dy: CGFloat) {
+        let dx = min(max(dx.rounded(), -1_000_000), 1_000_000), dy = min(max(dy.rounded(), -1_000_000), 1_000_000)
+        var v: UIView? = hit
+        while let cur = v {
+            // A waiting scroll (a closed swipe row's) scrolls as the wheel asks.
+            var target: UIScrollView? = cur as? ScrollView
+            if let waiting = cur as? NodeView, waiting.scrollDormant { waiting.needScroll(); target = waiting.scrollView }
+            // A grouped list's collection view scrolls in its place (LLP 1084 D8).
+            if target == nil, cur is GroupedScroller { target = cur as? UIScrollView }
+            if let sv = target {
+                let scrollsX = (sv as? ScrollView)?.scrollsX ?? false, scrollsY = (sv as? ScrollView)?.scrollsY ?? true
+                // Native bars and keyboard avoidance can make the resting
+                // start negative. Their insets are part of the usable range.
+                let i = sv.adjustedContentInset
+                let minX = -i.left, minY = -i.top
+                let maxX = max(minX, sv.contentSize.width + i.right - sv.bounds.width), maxY = max(minY, sv.contentSize.height + i.bottom - sv.bounds.height)
+                let o = sv.contentOffset
+                let takeX = scrollsX && dx != 0 && maxX > minX && ((dx > 0 && o.x < maxX) || (dx < 0 && o.x > minX))
+                let takeY = scrollsY && dy != 0 && maxY > minY && ((dy > 0 && o.y < maxY) || (dy < 0 && o.y > minY))
+                // At its top, the scroller a navigation bar follows takes a tick up only if a title it opens moves it
+                let pull = !takeY && scrollsY && dy < 0 && o.y <= minY && Agent.bar(following: sv) != nil
+                if takeX || takeY || pull {
+                    // A wheel interrupts a smooth correction as a drag does: a
+                    // plain write sends no animation end (LLP 1070.000 §11).
+                    if let list = sv.superview as? NodeView, let p = list.presenter, p.collections.animating.contains(list.id) {
+                        p.collections.animationEnded(list.id, dragging: true)
+                    }
+                    let before = (sv.contentOffset, sv.adjustedContentInset)
+                    Agent.rest(sv, at: CGPoint(x: o.x + (takeX ? dx : 0), y: o.y + (takeY || pull ? dy : 0)), x: takeX, y: takeY || pull)
+                    if takeX || takeY || sv.contentOffset != before.0 || sv.adjustedContentInset != before.1 {
+                        // As a trackpad's scroll shows them, fading after.
+                        sv.flashScrollIndicators()
+                        return
+                    }
+                }
+                if let owner = (sv as? ScrollView)?.scrollingNode ?? (sv.superview as? NodeView),
+                   (dx != 0 && owner.style["overscroll_behavior_x"]?.string ?? "auto" != "auto")
+                    || (dy != 0 && owner.style["overscroll_behavior_y"]?.string ?? "auto" != "auto") { return }
+            }
+            v = cur.superview
+        }
+    }
+
+    /// A key typed at a world's canvas, or a node in one, takes the keyboard's route first, as
+    /// any other key the agent types here does: the shortcuts, then the
+    /// canvas's `key` handlers and its ancestors'. One that takes it ends it
+    /// there, as on the web and macOS (the platformer's diary, R8). Nil: the
+    /// world has it (`canvasType`).
+    func canvasRouted(_ v: NodeView, _ req: [String: Any]) -> [String: Any]? {
+        let phase = req["phase"] as? String
+        // A chord is its modifiers and its key (b6 review B6): `Shift+F24`
+        // or `Control+v` meets the shortcuts with what it holds.
+        guard phase == nil || phase == "down", let chord = req["key"] as? String else { return nil }
+        let (held, key) = KeyCodes.split(chord)
+        guard let device = KeyCodes.device(key), !KeyCodes.modifier(device.code), v.inputCanvas != nil else { return nil }
+        if !v.isFirstResponder { _ = v.becomeFirstResponder() }
+        var reply: [String: Any] = ["typed": Int(v.id), "key": chord, "delivery": "recognized"]
+        if let phase { reply["phase"] = phase }
+        // The down was taken; its up belongs to no world.
+        let taken = { [self] () -> [String: Any] in
+            if phase == "down", let token = req["releaseKey"] as? String { keyReleases[token] = { ["phase": "up", "delivery": "recognized"] } }
+            return reply
+        }
+        #if os(iOS)
+        if let node = presenter.shortcut(key: device.key, held: held, focus: v) {
+            // A repeat is not a press, as on every host.
+            if req["repeat"] as? Bool != true { presenter.pressShortcut(node) }
+            reply["shortcut"] = Int(node.id)
+            return taken()
+        }
+        #endif
+        return presenter.keyDown(at: v.isFirstResponder ? v : nil, device.key, held: held) ? taken() : nil
+    }
+
+    /// Set an input's text as typing does: the field focused, all selected,
+    /// the text inserted — the field sends one change with the new value.
+    func type(_ req: [String: Any]) -> [String: Any] {
+        if presenter.navigation.holdsAgentTargets { return ["error": "Typing is held by a UIKit transition. Run clock settle first."] }
+        guard let v = view(req), v.window != nil else { return miss(req) }
+        guard !v.disabled else { return ["error": "view \(v.id) is disabled"] }
+        // An inert view takes no input, as a person cannot reach it (HTML inert; a modal presentation's background)
+        guard !v.inert else { return ["error": "view \(v.id) is inert"] }
+        #if os(iOS)
+        if v.headerSearch != nil, presenter.navigation.drawnSearch(v) == nil {
+            return ["error": "UIKit's search editor is unavailable. Tap the visible Search button and run clock settle."]
+        }
+        #endif
+        if let edit = req["clipboard"] as? String { return withAgentPasteboard(req) { clipboardType(v, edit, req["text"] as? String, board: $0) } }
+        if session.canvases.wantsInput(v.id) {
+            if let routed = canvasRouted(v, req) { return routed }
+            // The world hears the key a chord names, not the chord's string.
+            var bare = req
+            if let chord = req["key"] as? String { bare["key"] = KeyCodes.split(chord).key }
+            return canvasType(v, bare)
+        }
+        if v.isSurfaceControl, let key = req["key"] as? String, let code = KeyCodes.device(key)?.code, ["Space", "Enter", "NumpadEnter"].contains(code) {
+            let phase = req["phase"] as? String
+            guard phase == nil || phase == "down" || phase == "up" else { return ["malformed": true, "error":"key: not a phase: \(phase!)"] }
+            guard v.focusSurfacePointer() else { return ["error":"control cannot take focus"] }
+            for step in phase.map({ [$0] }) ?? ["down", "up"] {
+                guard v.controlKey(code, down: step == "down") else { return ["error":"control \(v.props["action"] ?? "") refused input"] }
+            }
+            if phase == "down", let token = req["releaseKey"] as? String {
+                keyReleases[token] = { [weak v] in
+                    guard let v else { return ["phase":"up", "delivery":"recognized"] }
+                    return v.controlKey(code, down: false) ? ["phase":"up", "delivery":"recognized"] : ["error":"control refused release"]
+                }
+            }
+            return ["typed":v.id, "key":key, "delivery":"recognized"]
+        }
+        if req["key"] == nil, let reply = presenter.controls.family.type(v, req["text"] as? String ?? "") { return reply }
+        #if os(iOS)
+        if let key = req["key"] as? String, let reply = presenter.controls.family.rangeKey(v, key, phase: req["phase"] as? String, repeats: req["repeat"] as? Bool == true) {
+            if req["phase"] as? String == "down", let token = req["releaseKey"] as? String {
+                keyReleases[token] = { [weak presenter, weak v] in
+                    if let v { _ = presenter?.controls.family.rangeKey(v, key, phase: "up") }
+                    return ["phase": "up", "delivery": "host-activation"]
+                }
+            }
+            return reply
+        }
+        #endif
+        if v.props["editable"] == "false", req["key"] == nil || ["Enter", "Backspace"].contains(req["key"] as? String ?? "") { return ["error": "view \(v.id) is readonly"] }
+        // @ref LLP 1038 D11 — type on the root delivers a location.
+        if v.props["navigationBack"] != nil, req["key"] == nil {
+            let location = session.typedLocation(req["text"] as? String ?? "")
+            return session.navigate(location, external: true) ? ["typed": Int(v.id), "value": location, "delivery": "recognized"] : ["error": "navigate refused"]
+        }
+        if v.kind == "iframe" { return session.webviews.type(v, request: req) }
+        if let key = req["key"] as? String, let device = KeyCodes.device(key), let canvas = v.inputCanvas,
+           v.forwardsCanvasKey(device.code) {
+            guard v.becomeFirstResponder() else { return ["error": "view takes no focus"] }
+            if let routed = canvasRouted(v, req) { return routed }
+            let phase = req["phase"] as? String
+            guard phase == nil || phase == "down" || phase == "up" else { return ["malformed": true, "error":"key: not a phase: \(phase!)"] }
+            for step in phase.map({ [$0] }) ?? ["down", "up"] {
+                guard session.canvases.input(canvas, ["t": "key", "code": device.code, "key": device.key, "down": step == "down", "repeat": false]) else { return ["error":"surface refused key"] }
+            }
+            if phase == "down", let token = req["releaseKey"] as? String {
+                keyReleases[token] = { [weak self, weak canvas] in
+                    if let self, let canvas { guard self.session.canvases.input(canvas, ["t": "key", "code": device.code, "key": device.key, "down": false, "repeat": false]) else { return ["error":"surface refused key release"] } }
+                    return ["phase": "up", "delivery": "recognized"]
+                }
+            }
+            return ["typed": v.id, "key": key, "delivery": "recognized"]
+        }
+        if let key = req["key"] as? String {
+            // A key at the target as a hardware keyboard's (KeyEvents.swift):
+            // the focus's `key` handlers and its ancestors', then, unless one
+            // prevented it, its default — a press, or the editor's edit, made
+            // here since UIKit synthesizes no presses. A target that takes no
+            // focus leaves it where it is, as the web's `focus()` on one does.
+            // A chord's modifiers ride with its key; with Control or Command
+            // held a key types nothing, as a keyboard's shortcut does not.
+            let (held, bare) = KeyCodes.split(key)
+            // The same names as the web. A letter keeps the case the driver
+            // named (`P` is "P"); an unknown name is never inserted as text.
+            guard let device = KeyCodes.device(bare) else { return ["malformed": true, "error": "key: unsupported key \(bare)"] }
+            let name = bare.count == 1 && bare != " " ? bare : device.key
+            let types = name.count == 1 && !held.contains("Control+") && !held.contains("Meta+")
+            // A release focuses nothing: a Tab's down has already moved the
+            // focus, which its up must not take back.
+            let phase = req["phase"] as? String
+            let responder = v.projectedReorderResponder() ?? v
+            if phase != "up" {
+                if let f = v.textArea { if !f.isFirstResponder { _ = f.becomeFirstResponder() } }
+                else if let f = v.selectionField { if !f.isFirstResponder { _ = f.becomeFirstResponder() } }
+                else if responder.canBecomeFirstResponder, !responder.isFirstResponder { _ = responder.becomeFirstResponder() }
+            }
+            // With nothing focused the first root hears it, as a keyboard's key reaches it (`ExactView`).
+            let focus = v.field != nil || v.textArea != nil || responder.isFirstResponder || v.handlers.contains("press") ? v : presenter.focusedNode == nil ? presenter.keyRoot : nil
+            // The release's `keyup` handlers at the focus: after the
+            // down, or when a held key comes up. A modifier's own keydown
+            // holds it and its keyup no longer does, as DOM's.
+            let code = device.code, lone = KeyCodes.modifier(code)
+            let downHeld = lone ? KeyCodes.held(held, name, true) : held, upHeld = lone ? KeyCodes.held(held, name, false) : held
+            // A chord's modifiers are their own keys around it, as a keyboard's
+            // (KeyCodes.modifierPresses; Charlie, 2026-10-07): down in order
+            // before the shortcuts and the key, up in reverse after its keyup,
+            // each keyup without its own bit.
+            let presses = KeyCodes.modifierPresses(key)
+            // Tab's release, its modifiers' too, reaches where its down left
+            // the focus, as a keyboard's keyup reaches the focused element.
+            let heardUp = { [weak presenter, weak focus] in
+                let at = name == "Tab" ? presenter?.focusedNode : focus
+                _ = presenter?.keyUp(at: at, name, held: upHeld, code: code)
+                for (i, m) in presses.enumerated().reversed() {
+                    _ = presenter?.keyUp(at: at, m.key, held: i > 0 ? presses[i - 1].held : "", code: KeyCodes.device(m.key)?.code ?? "")
+                }
+            }
+            defer {
+                if phase != "down" { heardUp() }
+                if phase == "down", let token = req["releaseKey"] as? String { keyReleases[token] = { heardUp(); return ["phase": "up", "delivery": "recognized"] } }
+            }
+            if phase != "up" { presenter.heldKey(at: focus) } // before the shortcuts: a key on a held node lets its hold go (HeldState.swift)
+            if phase != "up", req["repeat"] as? Bool != true { for m in presses { _ = presenter.keyDown(at: focus, m.key, held: m.held, code: KeyCodes.device(m.key)?.code ?? "") } }
+            // The page's shortcuts first, as the web's capture listener and
+            // macOS's `routeKey` hear them (gallery F18, ShortcutsIOS).
+            #if os(iOS)
+            if phase != "up", let node = presenter.shortcut(key: name, held: held, focus: focus ?? presenter.focusedNode) {
+                presenter.supersedePress() // a key, as `keyDown` and `performShortcut` take it
+                if req["repeat"] as? Bool != true { presenter.pressShortcut(node) }
+                return ["typed": Int(v.id), "key": key, "shortcut": Int(node.id), "delivery": "recognized"]
+            }
+            #endif
+            let unprevented = phase != "up" && !presenter.keyDown(at: focus, name, held: downHeld, code: code, repeats: req["repeat"] as? Bool == true)
+            // Tab's default moves the focus through the sequential order, as a
+            // hardware keyboard's Tab does (`NodeView.tabCommands`), from a field
+            // or textarea too, ending its editing (blur, and change if edited);
+            // Shift goes back. From no focus it takes the first stop. The web and
+            // Linux do the same (LLP 1088 D7.3); bench t9-profile, 2026-10-08.
+            if unprevented, name == "Tab", ["Control+", "Meta+", "Alt+"].allSatisfy({ !held.contains($0) }) {
+                presenter.moveFocus(backward: held.contains("Shift+"))
+            } else if unprevented, let focus {
+                if let f = focus.textArea {
+                    if name == "Enter" { f.insertText("\n") } else if name == "Backspace" { f.deleteBackward() }
+                    else if Agent.caretKey(name, in: f) {} else if types { f.insertText(name) }
+                    pendingTextReveal = f as? TextArea
+                } else if name == "Enter", let prompt = focus.headerField, let field = prompt.delegate as? PromptField {
+                    // A prompt's field is UIKit's, standing in for this one: its Return.
+                    _ = field.returnHeard(prompt)
+                } else if name == "Enter", let editor = focus.headerField, presenter.navigation.submitSearch(editor) {
+                    // The bar's search field: Return is the keyboard's Search key. Its text
+                    // field's own Return goes to UIKit's private delegate, which does not submit.
+                } else if let f = focus.selectionField {
+                    (f as? TextField)?.heard = name
+                    (f.delegate as? PromptField)?.heard = name
+                    if name == "Backspace" { if let prompt = f.delegate as? PromptField { prompt.deleteBackward(f) } else { f.deleteBackward() } } else if name == "Enter" { _ = f.delegate?.textFieldShouldReturn?(f) }
+                    else if Agent.caretKey(name, in: f) {} else if types { f.insertText(name) }
+                    (f as? TextField)?.heard = nil
+                    (f.delegate as? PromptField)?.heard = nil
+                } else if presenter.controls.roleKey(focus, name, held: held) || presenter.controls.radioKey(focus, name, held: held) { // LLP 1166.000; x2apps survey #2
+                } else {
+                    #if os(iOS)
+                    _ = focus.activateKey(name)
+                    #else
+                    if focus.handlers.contains("press") || focus.defaultLink != nil, name == "Enter" || (name == " " && focus.props["href"] == nil) { presenter.press(focus.id) }
+                    #endif
+                }
+            }
+            return ["typed": Int(v.id), "key": key, "value": Agent.shownValue(v.textArea?.text ?? v.field?.text ?? "", of: v), "delivery": "recognized"]
+        }
+        if let f = v.textArea {
+            f.becomeFirstResponder()
+            f.selectAll(nil)
+            f.insertText(TextInputLimit.prefix(req["text"] as? String ?? "", props: v.props))
+            // UITextView reveals an insertion asynchronously, including
+            // when UIView animations are disabled. Observe it; never seek it.
+            pendingTextReveal = f as? TextArea
+            return ["typed": Int(v.id), "value": f.text ?? ""]
+        }
+        // Header search and prompts edit UIKit's displayed field, not their authored copy
+        guard let f = v.selectionField else { return ["error": "view \(v.id) is not an input"] }
+        let text = TextInputLimit.prefix(req["text"] as? String ?? "", props: v.props)
+        f.becomeFirstResponder()
+        f.selectAll(nil)
+        f.insertText(text)
+        return ["typed": Int(v.id), "value": Agent.shownValue(f.text ?? "", of: v)]
+    }
+
+    /// A hardware keyboard's caret keys in a field, which UIKit performs and
+    /// a driver's key does not: ArrowLeft and ArrowRight move the caret (or
+    /// collapse a selection to that side), Delete removes what follows it —
+    /// through `deleteBackward`, as Backspace does, so the field hears one
+    /// edit. The web's names and defaults (`type <field> key Delete`).
+    static func caretKey(_ name: String, in field: UIKeyInput & UITextInput) -> Bool {
+        guard ["ArrowLeft", "ArrowRight", "Delete"].contains(name), let range = field.selectedTextRange else { return false }
+        if name == "Delete" {
+            if range.isEmpty {
+                guard let next = field.position(from: range.end, offset: 1) else { return true }
+                field.selectedTextRange = field.textRange(from: next, to: next)
+            }
+            field.deleteBackward()
+            return true
+        }
+        let left = name == "ArrowLeft"
+        let edge = left ? range.start : range.end
+        let to = range.isEmpty ? field.position(from: edge, offset: left ? -1 : 1) ?? edge : edge
+        field.selectedTextRange = field.textRange(from: to, to: to)
+        return true
+    }
+
+    func displayFront() -> Any { Agent.frontRefusal(presenter.viewport.window) ?? true }
+
+    /// Points of `window`, in its points, where the display must show what
+    /// `drawHierarchy` drew, for the simulator driver's check that nothing of
+    /// another process lies over the app (a notification banner leaves the
+    /// app active and its window key): a 16-point grid, less the status bar,
+    /// the bottom safe area, the keyboard, and each of `backdropRects`.
+    func displayOwnPoints(_ window: UIWindow) -> [[Double]] {
+        let skipped = backdropRects(window)
+        let top = window.safeAreaInsets.top + 4
+        let bottom = min(window.bounds.height - window.safeAreaInsets.bottom, keyboardTopForCheck() ?? .infinity) - 4
+        var points: [[Double]] = []
+        for y in stride(from: top, through: bottom, by: 16) {
+            for x in stride(from: CGFloat(8), through: window.bounds.width - 8, by: 16) where !skipped.contains(where: { $0.contains(CGPoint(x: x, y: y)) }) {
+                points.append([Agent.r2(x), Agent.r2(y)])
+            }
+        }
+        return points
+    }
+
+    /// Each visible layer of `window` that draws what is behind it (glass, a
+    /// blur, a portal) or filters what it draws, in window points, with 12
+    /// points around it for a glass edge's light and shadow: what
+    /// `drawHierarchy` draws only approximately.
+    func backdropRects(_ window: UIWindow) -> [CGRect] {
+        var skipped: [CGRect] = []
+        // A blur whose radius is unset or 0 (a navigation bar's between
+        // transitions) changes nothing: there the display matched the app's
+        // drawing exactly (euxy's Patterns bar, light and dark). The radius,
+        // and whether a backdrop only captures, are Core Animation's private
+        // keys, which only a development build reads (LLP 1035.003 §3); a
+        // production one counts every filter and backdrop, which leaves the
+        // display's pixels in more of the picture, never fewer.
+        func changes(_ layer: CALayer, _ path: String) -> Bool {
+            ((layer.value(forKey: path) as? [Any]) ?? []).contains { filter in
+                #if EXACT_INSPECT
+                let name = String(describing: filter)
+                guard name.contains("Blur") else { return true }
+                return ((layer.value(forKeyPath: "\(path).\(name).inputRadius") as? NSNumber)?.doubleValue ?? 0) != 0
+                #else
+                return true
+                #endif
+            }
+        }
+        func onlyCaptures(_ layer: CALayer) -> Bool {
+            #if EXACT_INSPECT
+            return (layer.value(forKey: "captureOnly") as? Bool) == true
+            #else
+            return false
+            #endif
+        }
+        func visit(_ layer: CALayer) {
+            guard !layer.isHidden, layer.opacity > 0, (layer as? NodeLayer)?.drawnElsewhere != true else { return }
+            let kind = String(describing: Swift.type(of: layer))
+            // A backdrop that only captures (a scroll edge effect's source) draws nothing.
+            let backdrop = ["Backdrop", "Portal", "SDF", "Glass"].contains(where: kind.contains)
+                && !(kind.contains("Backdrop") && onlyCaptures(layer))
+            if backdrop || changes(layer, "filters") || changes(layer, "backgroundFilters") {
+                skipped.append(layer.convert(layer.bounds, to: window.layer).insetBy(dx: -12, dy: -12))
+                return
+            }
+            layer.sublayers?.forEach(visit)
+        }
+        visit(window.layer)
+        return skipped
+    }
+
+    /// What UIKit has presented over the app's window, by what a person calls it: "alert", "action sheet", "menu",
+    /// "popover" or "sheet" (a presented route); nil with nothing presented. The innermost one: a sheet's own alert reads as the alert.
+    func presentedOverApp() -> String? {
+        var found: UIViewController?
+        func visit(_ c: UIViewController) {
+            var at = c
+            while let next = at.presentedViewController { found = next; at = next }
+            for child in c.children { visit(child) }
+        }
+        guard let window = presenter.viewport.window, let root = window.rootViewController else { return nil }
+        visit(root)
+        if let alert = found as? UIAlertController { return alert.preferredStyle == .alert ? "alert" : "action sheet" }
+        #if os(iOS)
+        if found is UIActivityViewController { return "share sheet" }
+        #endif
+        // A menu one of the popovers gave UIKit (`--touch platform`), however
+        // UIKit presents it; tvOS has no menus or popovers.
+        #if !os(tvOS)
+        if menuShown(in: window) { return "menu" }
+        #endif
+        guard let top = found else { return nil }
+        #if !os(tvOS)
+        if top.modalPresentationStyle == .popover { return "popover" }
+        #endif
+        return "sheet"
+    }
+
+    /// The system appearance (LLP 1061 D5): the window scene's trait, which
+    /// the window's own style — the app's `setScheme` — overrides, as the
+    /// Settings switch sits beneath an app's choice.
+    /// An app whose Info.plist fixes `UIUserInterfaceStyle` (the manifest's
+    /// `userInterfaceStyle`) ignores it, as it ignores the device's switch.
+    private func updateSceneTraits(in window: UIWindow) {
+        let windows = window.windowScene?.windows ?? [window]
+        for w in windows {
+            w.updateTraitsIfNeeded()
+            var vc = w.rootViewController
+            while let current = vc {
+                current.updateTraitsIfNeeded()
+                current.viewIfLoaded?.updateTraitsIfNeeded()
+                vc = current.presentedViewController
+            }
+        }
+        session.view?.updateTraitsIfNeeded()
+    }
+
+    func systemScheme(dark: Bool) {
+        guard !["Light", "Dark"].contains(Bundle.main.object(forInfoDictionaryKey: "UIUserInterfaceStyle") as? String ?? "") else { return }
+        guard let window = session.presenter.viewport.window ?? session.view?.window else { return }
+        window.windowScene?.traitOverrides.userInterfaceStyle = dark ? .dark : .light
+        updateSceneTraits(in: window)
+    }
+    var systemDark: Bool { (session.presenter.viewport.window ?? session.view?.window)?.windowScene?.traitCollection.userInterfaceStyle == .dark }
+    /// `prefer contrast more` (LLP 1095 D7): the scene's contrast trait, so
+    /// platform colours resolve as Increased Contrast shows them.
+    func systemContrast(more: Bool) {
+        guard let window = session.presenter.viewport.window ?? session.view?.window else { return }
+        window.windowScene?.traitOverrides.accessibilityContrast = more ? .high : .normal
+        updateSceneTraits(in: window)
+    }
+    #if os(iOS)
+    /// `prefer ask-siri` (LLP 1094.000 D10): whether UIKit adds its Ask Siri
+    /// item to a context menu. UIKit reads that from a private scene trait,
+    /// which the simulator leaves unavailable, having no Siri to offer.
+    private static let askSiriTrait: AnyClass? = NSClassFromString("_UITraitIntelligentAssistantAvailability")
+    /// Why `prefer ask-siri` cannot be set here, when it cannot.
+    var askSiriRefusal: String? {
+        if Self.askSiriTrait == nil { return "prefer: ask-siri: this iOS adds no Ask Siri to menus" }
+        if session.presenter.viewport.window?.windowScene == nil { return "prefer: ask-siri: the app has no window scene yet" }
+        return nil
+    }
+    func systemAskSiri(available: Bool) {
+        guard let scene = session.presenter.viewport.window?.windowScene, let trait = Self.askSiriTrait else { return }
+        let overrides = (scene as NSObject).value(forKey: "traitOverrides") as AnyObject
+        if available {
+            let set = NSSelectorFromString("setNSIntegerValue:forTrait:")
+            typealias Set = @convention(c) (AnyObject, Selector, Int, AnyClass) -> Void
+            unsafeBitCast(overrides.method(for: set), to: Set.self)(overrides, set, 1, trait)
+        } else {
+            _ = overrides.perform(NSSelectorFromString("removeTrait:"), with: trait)
+        }
+        scene.windows.forEach { $0.updateTraitsIfNeeded() }
+    }
+    var systemAskSiri: Bool {
+        guard let traits = session.presenter.viewport.window?.windowScene?.traitCollection, let trait = Self.askSiriTrait else { return false }
+        let read = NSSelectorFromString("valueForNSIntegerTrait:")
+        typealias Read = @convention(c) (AnyObject, Selector, AnyClass) -> Int
+        return unsafeBitCast(traits.method(for: read), to: Read.self)(traits, read, trait) != 0
+    }
+    #endif
+}
+#endif

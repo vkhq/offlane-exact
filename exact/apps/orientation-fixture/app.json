@@ -1,0 +1,27 @@
+{
+  "$schema": "../../scripts/app.schema.json",
+  "name": "Orientation Fixture",
+  "short_name": "Orientation",
+  "id": "com.exact.orientationfixture",
+  "start_url": "/",
+  "display": "standalone",
+  "app": {
+    "id": "com.exact.orientationfixture",
+    "name": "Orientation Fixture"
+  },
+  "host": {
+    "ios": {
+      "minimumOS": "17.0",
+      "deviceFamily": ["iphone", "ipad"]
+    },
+    "macos": {
+      "minimumOS": "14.0",
+      "window": { "width": 402, "height": 700, "minWidth": 320, "minHeight": 420 }
+    },
+    "web": {}
+  },
+  "deploy": {
+    "store": { "web": "0", "macos": "0", "ios": "0", "linux": "0" }
+  },
+  "rust": { "data": { "crate": "orientation-fixture-data", "type": "orientation_fixture_data::Fixture", "source": "orientation_fixture_data::Fixture" } }
+}

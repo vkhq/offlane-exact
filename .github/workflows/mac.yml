@@ -1,0 +1,83 @@
+# Builds the launcher's macOS app on a GitHub-hosted Mac, runs its tests there,
+# and uploads the .app as a zip (artifact "offlane-launcher-macos"), for
+# scripts/get-mac-build.sh to fetch. Started by hand or by a cloud session:
+#   gh workflow run mac.yml --ref <branch>
+# A Mac minute counts as ten Linux minutes against the account's Actions quota,
+# so this runs only when asked.
+name: mac
+
+on:
+  workflow_dispatch:
+    inputs:
+      tests:
+        description: Run the launcher's tests on macOS first
+        type: boolean
+        default: true
+
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  EXACT_FEEDBACK: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: xcode-27  # macOS 27 with Xcode 27.1: Exact's Swift needs its SDK and Swift 6.4
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode and Swift
+        run: |
+          ls -d /Applications/Xcode* || true
+          xcodebuild -version
+          swift --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup/toolchains
+            ~/.cache/exact
+            exact/target
+            launcher/target
+          key: mac-${{ hashFiles('EXACT_PIN') }}-${{ github.sha }}
+          restore-keys: mac-${{ hashFiles('EXACT_PIN') }}-
+
+      - name: Bootstrap (Bun, exact setup, first compile)
+        run: scripts/bootstrap.sh
+
+      - name: What a macOS build needs
+        working-directory: launcher
+        run: ~/.bun-1.4.2/bin/bun ../exact/scripts/exact.mjs setup --check --platform macos
+
+      - name: Tests on macOS
+        if: ${{ inputs.tests }}
+        working-directory: launcher
+        run: ~/.bun-1.4.2/bin/bun exact.mjs test macos
+
+      - name: Build the app
+        id: build
+        working-directory: launcher
+        run: |
+          ~/.bun-1.4.2/bin/bun exact.mjs mac --release --json > ../build.json
+          tail -1 ../build.json
+          app="$(~/.bun-1.4.2/bin/bun -e 'const lines = require("fs").readFileSync("../build.json", "utf8").trim().split("\n"); const j = JSON.parse(lines.at(-1)); console.log(j.path ?? j.artifact ?? "")')"
+          test -d "$app" || { echo "no .app at '$app'"; exit 1; }
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+
+      - name: Zip
+        run: |
+          ditto -c -k --keepParent "${{ steps.build.outputs.app }}" offlane-launcher-macos.zip
+          echo "${{ github.sha }}" > built-from.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: offlane-launcher-macos
+          path: |
+            offlane-launcher-macos.zip
+            built-from.txt
+          retention-days: 14

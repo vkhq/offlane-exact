@@ -1,0 +1,57 @@
+# Runs the same bootstrap a cloud session runs, on the same Ubuntu, then the
+# checks a cloud session can make: Contract build, web and Linux tests. Use it
+# after changing scripts/ or EXACT_PIN, to see the cloud setup still works.
+name: linux
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  EXACT_FEEDBACK: "0"
+  CARGO_TERM_COLOR: always
+  # The cloud session's hook sets the same (scripts/session-start.sh).
+  CHROME: /usr/bin/google-chrome
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk (the runner image fills most of its 72 GB)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+
+      - name: Packages (as the environment's setup script installs them)
+        run: sudo bash scripts/cloud-environment-setup.sh
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup/toolchains
+            ~/.cache/exact
+            exact/target
+            launcher/target
+          key: linux-${{ hashFiles('EXACT_PIN') }}-${{ github.sha }}
+          restore-keys: linux-${{ hashFiles('EXACT_PIN') }}-
+
+      - name: Bootstrap
+        run: scripts/bootstrap.sh
+
+      - name: Tests on the web host
+        working-directory: launcher
+        run: ~/.bun-1.4.2/bin/bun exact.mjs test web
+
+      - name: Tests on the Linux host (headless)
+        working-directory: launcher
+        run: ~/.bun-1.4.2/bin/bun exact.mjs test linux
+
+      - name: Disk used
+        if: always()
+        run: df -h . && du -sh exact/target launcher/target ~/.rustup ~/.cargo 2>/dev/null || true

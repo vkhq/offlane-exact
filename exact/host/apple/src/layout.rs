@@ -1,0 +1,1475 @@
+//! Layout receipts survive silent list settling until the presenter sees them.
+use super::*;
+#[cfg(test)]
+#[path = "advance_tests.rs"]
+mod advance_tests;
+#[path = "closed.rs"]
+pub(super) mod closed;
+#[cfg(test)]
+#[path = "inert_commit_tests.rs"]
+mod inert_commit_tests;
+#[path = "scroll_overflow.rs"]
+pub(crate) mod scroll_overflow;
+#[path = "separator.rs"]
+pub(super) mod separator;
+use scroll_overflow::scaled_content;
+
+/// The props `emit_layout` derives from a node's layout, not its author's.
+pub(super) const DERIVED_PROPS: [&str; 10] = [
+    "boxExtendEdges",
+    "boxExtension",
+    "fitScale",
+    "fixedHidden",
+    "fixedHost",
+    "flexGrows",
+    "listMarker",
+    "textOffset",
+    "textLeft",
+    "textWidth",
+];
+
+impl<D: DataSource> Host<D> {
+    /// Configure support, admit one batch, or run the frame tasks after admission.
+    pub fn timer_waits(&mut self, kinds: u8, cutoff: f64, mode: u32) -> String {
+        let kinds = exact_runner::WaitKinds::from_bits(kinds);
+        if mode == 0 {
+            self.runner.hold_waits(kinds);
+            let mut batch = Batch::new();
+            self.state_onto(&mut batch);
+            return self.write(batch, None);
+        }
+        if mode == 2 {
+            let a = self.runner.complete_frame_tasks(cutoff);
+            return self.advanced(a);
+        }
+        let admitted = self.runner.release_waits(kinds, cutoff);
+        let continuing = admitted.continuing;
+        let mut out = self.advanced(admitted.advanced);
+        if continuing {
+            out.pop();
+            out.push_str(",\"waitContinue\":true}");
+        }
+        out
+    }
+
+    pub(super) fn write(&mut self, batch: Batch, error: Option<&str>) -> String {
+        self.write_batch(batch, error, false)
+    }
+
+    /// Writes `batch` for the presenter; every batch with ops is written
+    /// here. From a failed layout until one settles, whatever turn made the
+    /// batch, its layout geometry is taken out, including what an earlier
+    /// pass staged in it, and the settled layout sends it again. The failed
+    /// layout's own batch also loses its motion samples; later batches keep
+    /// theirs, as nothing would send them again.
+    pub(super) fn write_batch(
+        &mut self,
+        mut batch: Batch,
+        error: Option<&str>,
+        finished: bool,
+    ) -> String {
+        self.quiet_collection = None;
+        #[cfg(test)]
+        {
+            self.batch_writes += 1;
+        }
+        if let Some(preloads) = &self.preloads {
+            if self.preload_accepted && !self.preload_content.is_empty() {
+                preloads.committed(std::mem::take(&mut self.preload_content), self.runner.seq());
+            }
+            for fact in preloads.journal() {
+                self.runner.log(format!(
+                    "preload {} {} {:?}",
+                    fact.name, fact.origin, fact.outcome
+                ));
+            }
+            batch.journal.extend(self.runner.take_journal());
+        }
+        if batch.layout_provisional {
+            self.withhold_layout();
+        }
+        if self.layout_withheld {
+            batch.withhold(!batch.layout_provisional);
+        }
+        self.emit_reach(&mut batch);
+        batch.facts = self.facts_moved();
+        batch.landing = self.runner.data_timer_landing();
+        batch.stored = std::mem::take(&mut self.stored);
+        if std::mem::take(&mut self.window_state_changed) {
+            batch.window_state =
+                Some(serde_json::to_string(&self.runner.window_state()).expect("string map"));
+        }
+        batch.announced = self.runner.store().take_announced();
+        batch.wakelock = self.wakelock_moved();
+        batch.orientationlock = self.orientation_moved();
+        batch.must_finish = self.finish_moved();
+        batch.delivery_hold = self.delivery_hold_moved();
+        self.navigation_shapes(&mut batch);
+        // A package view's displayed state, by the same rule, now the
+        // presenter's covers are set (LLP 1133.008 D8 item 2).
+        self.runner.report_views();
+        // Every batch's exit, so an owed check is woken by whatever call comes at its deadline.
+        self.request_route_overflow();
+        let repeatable = finished && error.is_none() && batch.repeatable();
+        let deadline = self.route_overflow_due(if repeatable {
+            self.runner.collection_timer_due_ms()
+        } else {
+            self.runner.timer_due_ms()
+        });
+        self.finished_deadline =
+            (finished && error.is_none() && !self.resize_pending).then_some(deadline);
+        let key = repeatable.then(|| self.quiet_collection_key()).flatten();
+        let motion = self.motion_onto(&mut batch);
+        let out = batch.finish(deadline, motion, self.runner.now_ms(), error);
+        if let Some(key) = key {
+            self.quiet_collection = Some((key, out.clone()));
+        }
+        out
+    }
+
+    /// An empty batch, which has no geometry to hold: a refusal's.
+    pub(crate) fn refused(&self, error: Option<String>) -> String {
+        let mut batch = Batch::new();
+        batch.refused = true;
+        self.state_onto(&mut batch);
+        let (timers, motion) = (
+            self.route_overflow_due(self.runner.timer_due_ms()),
+            self.motion_onto(&mut batch),
+        );
+        batch.finish(timers, motion, self.runner.now_ms(), error.as_deref())
+    }
+
+    /// Whether the display link runs for the batch: something animates or
+    /// waits for a frame, or the page awaits its first present. Sets
+    /// `present_only` when it is that wait alone on a page with no canvas
+    /// (a canvas's ticks draw).
+    fn motion_onto(&self, batch: &mut Batch) -> bool {
+        let (quiescent, awaits) = (self.engine.quiescent(), self.awaits_present());
+        batch.present_only = quiescent && awaits && self.runner.plan().surfaces.is_empty();
+        !quiescent || awaits
+    }
+
+    pub(super) fn state_onto(&self, batch: &mut Batch) {
+        batch.spatial = self.engine.spatial();
+        batch.frames = self.runner.wants_frames();
+        if self.runner.uses_native_timers() {
+            batch.native_timers = Some(self.runner.native_timers());
+        }
+        if self.runner.plan().timers.iter().any(|t| t.wait != 0) {
+            batch.waits = Some(self.runner.waits());
+        }
+        batch.seq = self.runner.seq_range();
+        batch.alerts = self.runner.take_alerts();
+        batch.budget_warning = self.runner.take_budget_warning();
+        batch.journal = self.runner.take_journal();
+        if let Some(canvas) = self.turn.canvas {
+            (canvas.onto)(self, batch);
+        }
+    }
+
+    fn withhold_layout(&mut self) {
+        // These geometry rows will be withheld. Force a settled retry to
+        // publish them even if the kernel's last guessed boxes compare equal.
+        self.layout_withheld = true;
+        for (_, published) in self.flat.hits.values_mut() {
+            *published = false;
+        }
+        for m in self.mirror.values_mut() {
+            m.frame = None;
+        }
+        self.pending_layout.extend(
+            self.mirror
+                .keys()
+                .filter_map(|id| self.runner.kernel().node(*id).map(|n| n.key)),
+        );
+    }
+
+    pub(super) fn record_layout(&mut self, receipt: &exact_kernel::LayoutReceipt) {
+        self.route_overflow.dirty |=
+            !receipt.updated.is_empty() || !receipt.flow_changed.is_empty();
+        self.pending_layout
+            .extend(receipt.updated.iter().chain(&receipt.flow_changed).copied());
+    }
+
+    pub(super) fn queue_layout(&mut self, id: ViewId) {
+        if let Some(node) = self.runner.kernel().node(id) {
+            if !node.is_inline_run() {
+                self.pending_layout.insert(node.key);
+            }
+        }
+    }
+
+    // Logical ancestry can change an editor's inherited spelling hint without
+    // moving it. Visit that affected subtree only on a topology/hint change.
+    pub(super) fn queue_layout_subtree(&mut self, id: ViewId) {
+        let mut stack = vec![id];
+        while let Some(id) = stack.pop() {
+            if let Some(node) = self.runner.kernel().node(id) {
+                if !node.is_inline_run() {
+                    self.pending_layout.insert(node.key);
+                }
+                stack.extend(node.children());
+            }
+        }
+    }
+    /// Lay every root out under the viewport and emit the parent-relative
+    /// frames and scroll content sizes that changed. One that fails is
+    /// owed (`layout_owed`) until one succeeds.
+    pub(super) fn layout(&mut self, batch: &mut Batch) -> Result<(), String> {
+        // Before the pass, which emits the frames of what the re-send queues
+        self.send_bar_text(batch);
+        let laid = self.layout_pass(batch);
+        self.layout_owed = laid.is_err();
+        laid
+    }
+
+    /// The readouts that came to take a bar's type, or stopped, outside the
+    /// commit that styled them (LLP 1141.004 D3): their subtrees' rows and
+    /// paragraphs sent again.
+    fn send_bar_text(&mut self, batch: &mut Batch) {
+        let roots = self.runner.kernel_mut().take_bar_text_flips();
+        if roots.is_empty() {
+            return;
+        }
+        let mut stack = roots;
+        while let Some(id) = stack.pop() {
+            let Some(children) = self.runner.kernel().node(id).map(|n| n.children()) else {
+                continue;
+            };
+            stack.extend(children);
+            self.update(id, batch);
+        }
+        self.emit_paragraphs(batch);
+    }
+
+    fn layout_pass(&mut self, batch: &mut Batch) -> Result<(), String> {
+        if let Some((callback, ctx, installed)) = self.font_hook.as_mut() {
+            if self.runner.runtime_font_count() != *installed {
+                let runtime = self.runner.runtime_font_stacks();
+                crate::measure::install_fonts(self.runner.plan(), &runtime, *callback, *ctx);
+                *installed = runtime.len();
+            }
+        }
+        #[cfg(test)]
+        {
+            self.layout_calls += 1;
+        }
+        self.sync_height_owner()?;
+        self.sync_height_motion()?;
+        self.height_presented.clear();
+        let epoch = self.runner.kernel().epoch();
+        self.height_presented
+            .extend(
+                self.height_sampling
+                    .iter()
+                    .map(|(node, px)| exact_kernel::PresentedHeight {
+                        node: *node,
+                        px: *px,
+                        epoch,
+                    }),
+            );
+        let (w, h) = self.viewport;
+        let environment = self.runner.kernel().env();
+        for root in self.runner.roots() {
+            // A miss has filled its cache on main before returning. Re-run
+            // silently, collecting both receipts so a final unchanged frame
+            // still replaces the provisional geometry the presenter never saw.
+            for attempt in 0..3 {
+                let before = self.runner.kernel().provisional_layouts();
+                if self.content_region.is_some() {
+                    self.region_layout(root, Offer::definite(w, h), batch)?;
+                } else {
+                    self.runner.count_kernel_layout();
+                    let receipt = self
+                        .runner
+                        .kernel_mut()
+                        .compute_layout_presented(
+                            root,
+                            Offer::definite(w, h),
+                            &self.height_presented,
+                        )
+                        .map_err(|e| format!("layout: {e:?}"))?;
+                    self.runner.report_flow_skipped(&receipt.flow_skipped);
+                    self.runner
+                        .report_fragment_skipped(&receipt.fragment_skipped);
+                    self.runner.moved(&receipt.changed);
+                    self.record_layout(&receipt);
+                }
+                batch.layout_provisional = self.runner.kernel().provisional_layouts() != before;
+                if !batch.layout_provisional {
+                    break;
+                }
+                if attempt == 2 {
+                    return Err("layout: field chrome remained provisional after three passes; batch refused before presentation".into());
+                }
+            }
+        }
+        if environment != self.runner.kernel().env() {
+            let readers: Vec<_> = self
+                .preorder()
+                .into_iter()
+                .filter(|&id| {
+                    self.runner
+                        .kernel()
+                        .node(id)
+                        .is_some_and(|node| exact_kernel::uses_env(node.style))
+                })
+                .collect();
+            for id in readers {
+                self.update(id, batch);
+            }
+            self.emit_paragraphs(batch);
+        }
+        self.sync_inline_image_paragraphs(batch);
+        self.height_projection.clear();
+        self.height_projection
+            .extend_from_slice(&self.height_sampling);
+        self.emit_layout(batch)
+    }
+
+    /// @ref LLP 1083 D3 — each sticky node's constraint, when it changed.
+    /// It follows its parent's and its scroller's boxes as well as its own,
+    /// so every sticky node is read again after a layout; there are few.
+    fn emit_sticky(&mut self, batch: &mut Batch) {
+        let kernel = self.runner.kernel();
+        let keys = kernel.sticky_nodes();
+        if keys.is_empty() && self.stickies.is_empty() {
+            return;
+        }
+        let mut now = IdMap::default();
+        for key in keys {
+            let Some(node) = kernel.node_by_key(key) else {
+                continue;
+            };
+            if let Some(c) = kernel.sticky_constraint(key) {
+                if self.layout_withheld || self.stickies.get(&node.id) != Some(&c) {
+                    batch.sticky(node.id, Some(&c));
+                }
+                now.insert(node.id, c);
+            }
+        }
+        for id in self.stickies.keys() {
+            if !now.contains_key(id) && kernel.node(*id).is_some() {
+                batch.sticky(*id, None);
+            }
+        }
+        self.stickies = now;
+    }
+
+    /// @ref LLP 1093 D7 — each box's fragments and each container's columns,
+    /// when they changed: the presenter's copy of the kernel's record.
+    fn emit_fragments(&mut self, batch: &mut Batch) {
+        let kernel = self.runner.kernel();
+        let keys = kernel.fragmented();
+        if keys.is_empty() && self.fragments.is_empty() {
+            return;
+        }
+        let mut now = IdMap::default();
+        for key in keys {
+            let Some(node) = kernel.node_by_key(key) else {
+                continue;
+            };
+            let record = crate::batch::fragments_json(kernel.fragments(key), kernel.columns(key));
+            if self.layout_withheld || self.fragments.get(&node.id) != Some(&record) {
+                batch.fragments(node.id, &record);
+            }
+            now.insert(node.id, record);
+        }
+        for id in self.fragments.keys() {
+            if !now.contains_key(id) && kernel.node(*id).is_some() {
+                batch.fragments(*id, "");
+            }
+        }
+        self.fragments = now;
+    }
+
+    /// LLP 1083.000 D4: publish ranks independently of geometry, including zero.
+    /// Only a view has one: an inline run, an SVG element and an option's
+    /// content are painted by their paragraph, scene or control, so a
+    /// paragraph of a hundred runs sends no rank when an earlier node comes
+    /// or goes.
+    pub(super) fn emit_ranks(&mut self, batch: &mut Batch) {
+        let order = self
+            .flat
+            .order
+            .take()
+            .unwrap_or_else(|| self.runner.kernel().paint_order());
+        for (id, placed) in order {
+            if self.flat.nodes.contains(&id)
+                || self.inline_runs.contains_key(&id)
+                || self.svg.is_element(id)
+                || self.option_part(id)
+            {
+                continue;
+            }
+            if self.ranks.insert(id, placed.rank) != Some(placed.rank) {
+                batch.rank(id, placed.rank);
+            }
+        }
+    }
+
+    /// The parent-relative frames and scroll content sizes that changed since
+    /// the presenter last heard them.
+    fn emit_layout(&mut self, batch: &mut Batch) -> Result<(), String> {
+        self.emit_flat_hits(batch);
+        if let Some(motion) = self.turn.motion {
+            (motion.list_moves)(self);
+        }
+        // Preserve publication order without a tree insertion for each touch.
+        self.queue_flat_descendants();
+        let mut pending: Vec<_> = std::mem::take(&mut self.pending_layout)
+            .into_iter()
+            .collect();
+        pending.sort_unstable();
+        // What this pass laid out anew, and which of those moved, for the
+        // fit-content routes above them (`emit_fitted`).
+        let mut visited: Vec<ViewId> = Vec::new();
+        let mut moved: IdSet<ViewId> = IdSet::default();
+        for key in pending {
+            let Some(node) = self.runner.kernel().node_by_key(key) else {
+                continue;
+            };
+            let id = node.id;
+            let native_protected = self.native_protected_id(id);
+            let kernel = self.runner.kernel();
+            let Some(node) = kernel.node(id) else {
+                continue;
+            };
+            if node.is_inline_run() || self.flat.nodes.contains(&id) {
+                continue;
+            }
+            let parent_id = if self.flat.nodes.is_empty() {
+                node.parent
+            } else {
+                self.presented_parent(id)
+            };
+            let m = self.mirror.entry(id).or_default();
+            // Silent list settling already updated kernel flow. Compare final
+            // shapes with what the presenter saw, just like frames; destroyed
+            // views drop this state with their mirror, and [] clears old ink.
+            // Region-owned views still receive flow invalidation even when
+            // their frames come from the selected native artifact below.
+            if self.layout_withheld || *m.flow != *node.flow_shapes() {
+                batch.flow(id, node.flow_shapes());
+                m.flow = node.flow_shapes().into();
+            }
+            if native_protected {
+                continue;
+            }
+            // A subtree a native container gave a containing block is laid
+            // out in that block's space, not its parent's (LLP 1115.002
+            // D8.2): its root's frame as published, sent again when it
+            // takes or loses the block, with the block's used size.
+            let block = kernel.host_block_size(id);
+            let parent = closed::fixed_frame_parent(&node, block.is_some(), parent_id);
+            let parent = parent.and_then(|p| kernel.node(p)).map(|p| p.frame);
+            let rel = relative(node.frame, parent);
+            // The detent measures the route alone, independently of the
+            // extent its scroller needs in the current sheet.
+            let overflow = style::effective_overflow(&node);
+            let fits = node
+                .props
+                .str(PropId::NavigationDetent)
+                .is_some_and(|d| d.split(' ').any(|w| w == "fit-content"));
+            if fits {
+                if !self.fit_routes.iter().any(|(r, _)| *r == id) {
+                    self.fit_routes.push((id, None));
+                }
+            } else {
+                self.fit_routes.retain(|(r, _)| *r != id);
+                m.fit_height = None;
+            }
+            visited.push(id);
+            let content = (!fits && overflow != (Overflow::Visible, Overflow::Visible))
+                .then(|| content_extent(&node, kernel));
+            if node.node_type == NodeType::TextInput {
+                for (name, hint) in [
+                    ("spellcheck", node.spellcheck()),
+                    ("writingSuggestions", node.writing_suggestions()),
+                ] {
+                    let next = hint.map(|value| value.to_string());
+                    if m.props.get(name) != next.as_ref() {
+                        if let Some(value) = next {
+                            batch.props(id, &[(name, value.clone())], &[]);
+                            m.props.insert(name, value);
+                        } else {
+                            batch.props(id, &[], &[name]);
+                            m.props.remove(name);
+                        }
+                    }
+                }
+            }
+            // A fitted paragraph's scale moves with its layout (LLP 1116.001 D1.4).
+            let fit = fit_scale(&node);
+            if m.props.get("fitScale") != fit.as_ref() {
+                match fit {
+                    Some(scale) => {
+                        batch.props(id, &[("fitScale", scale.clone())], &[]);
+                        m.props.insert("fitScale", scale);
+                    }
+                    None => {
+                        batch.props(id, &[], &["fitScale"]);
+                        m.props.remove("fitScale");
+                    }
+                }
+            }
+            self.emit_separators(id, batch);
+            let kernel = self.runner.kernel();
+            let Some(node) = kernel.node(id) else {
+                continue;
+            };
+            let m = self.mirror.entry(id).or_default();
+            // LLP 1131 D2: a scroller, or a box holding one, takes what its
+            // neighbours leave, which the iOS host asks before drawing the
+            // scroller under them: an item of a column flex container
+            // growing by 1 or more with no `max-height`, which takes every
+            // point of the free space (CSS Flexbox §9.7; a factor under 1
+            // takes only that share).
+            let column = node.parent.and_then(|p| kernel.node(p)).is_some_and(|p| {
+                p.style.display == exact_kernel::Display::Flex
+                    && matches!(
+                        p.style.flex_direction,
+                        exact_kernel::FlexDirection::Column
+                            | exact_kernel::FlexDirection::ColumnReverse
+                    )
+            });
+            let grows = (column
+                && node.style.flex_grow >= 1.0
+                && !node.style.mask.has(exact_kernel::StyleId::MaxHeight))
+            .then(|| "true".to_string());
+            m.derived_prop(id, "flexGrows", grows, batch);
+            let (fixed_host, fixed_hidden) = closed::fixed_props(&node, kernel);
+            m.derived_prop(id, "fixedHost", fixed_host, batch);
+            m.derived_prop(id, "fixedHidden", fixed_hidden, batch);
+            // The anonymous text item's placement within its content box.
+            let offset = kernel.text_line_offset(&node);
+            let item = kernel.text_item_box(&node);
+            for (name, value) in [
+                ("textOffset", (offset != 0.0).then_some(offset)),
+                ("textLeft", item.map(|item| item.x)),
+                ("textWidth", item.map(|item| item.width)),
+            ] {
+                let offset = value.map(crate::style::num);
+                if m.props.get(name) != offset.as_ref() {
+                    match offset {
+                        Some(value) => {
+                            batch.props(id, &[(name, value.clone())], &[]);
+                            m.props.insert(name, value);
+                        }
+                        None => {
+                            batch.props(id, &[], &[name]);
+                            m.props.remove(name);
+                        }
+                    }
+                }
+            }
+            // The edges it names to mirror on, for the host to size where the kernel has no band (`Presenter.sideExtension`)
+            m.derived_prop(
+                id,
+                "boxExtendEdges",
+                kernel
+                    .extension_edges(key)
+                    .map(|edges| edges.map(|on| if on { "1" } else { "0" }).join(" ")),
+                batch,
+            );
+            let extension = kernel.extension(key).filter(|edges| *edges != [0.0; 4]);
+            m.derived_prop(
+                id,
+                "boxExtension",
+                extension.map(|edges| edges.map(crate::style::num).join(" ")),
+                batch,
+            );
+            let field_content = published_content_box(&node, kernel);
+            let field_cell = node.is_cell_field();
+            if self.layout_withheld
+                || m.field_content.as_deref() != field_content.as_ref()
+                || m.field_cell != field_cell
+            {
+                m.field_content = field_content.map(Box::new);
+                m.field_cell = field_cell;
+                batch.field_content(id, field_content, field_cell);
+            }
+            let framed = m.frame != Some(rel);
+            if framed || m.block.is_some() != block.is_some() {
+                moved.insert(id);
+                m.frame = Some(rel);
+                batch.frame(id, rel.0, rel.1, rel.2, rel.3);
+            }
+            let implied = kernel.host_block_implied(id);
+            if m.block != block || m.implied != implied || (framed && block.is_some()) {
+                let had = m.block.is_some();
+                (m.block, m.implied) = (block, implied);
+                match block {
+                    Some(size) => batch.block(id, size, (rel.0, rel.1)),
+                    None if had => batch.unblock(id),
+                    None => {}
+                }
+            }
+            if let Some(c) = content {
+                if self.layout_withheld || m.content != Some(c) {
+                    m.content = Some(c);
+                    batch.content_at(id, c, m.fit_height);
+                }
+            }
+            // @ref LLP 1063 — a moved box plays from where it was.
+            if let Some(motion) = self.turn.motion.filter(|_| !self.presence.snap) {
+                (motion.observe_layout)(self, key, batch);
+            }
+        }
+        self.emit_fitted(&visited, &moved, batch);
+        self.emit_extents(!visited.is_empty(), batch);
+        if let Some(motion) = self.turn.motion {
+            (motion.snap_layout)(self, batch);
+        }
+        self.emit_sticky(batch);
+        self.place_timelines(batch);
+        self.emit_fragments(batch);
+        self.emit_tables(batch);
+        // A withheld batch held the scenes it placed: sent again
+        if self.layout_withheld {
+            self.svg.resend();
+            self.emit_svg(batch);
+        }
+        self.layout_withheld = false;
+        self.emit_ranks(batch);
+        self.emit_rides(&moved, batch);
+        self.emit_collections(batch)
+    }
+
+    /// The lists whose mounted rows this layout moved, when a runner commit
+    /// made it (`Presence::committed`) and not a resize or a host's fact,
+    /// which take places without motion: the presenter moves their rows
+    /// from where they showed, on one spring (`Batch::rides`), as a
+    /// collection view's batch update moves its cells.
+    fn emit_rides(&self, moved: &IdSet<ViewId>, batch: &mut Batch) {
+        if !self.presence.committed
+            || self.presence.snap
+            || self.presence.unauthored
+            || moved.is_empty()
+            || self.native_mode()
+        {
+            return;
+        }
+        let mut mounted = Vec::new();
+        for head in self.runner.collections_shallow() {
+            // A list still opening, restoring or new rides nothing: its rows have not shown settled yet (LLP 1010 §6.12)
+            if !self.runner.collection_live(head.view) {
+                continue;
+            }
+            self.runner.collection_mounted(head.view, &mut mounted);
+            if mounted.iter().any(|(wrapper, _)| moved.contains(wrapper)) {
+                batch.rides.push(head.view);
+            }
+        }
+    }
+
+    /// Commits from an entry where only the commits move the tree
+    /// (`inert_entry`): a list's feedback, an event's action, an advance, a
+    /// pump of replies, a module's event.
+    /// The flag ends with the commit, even when a panic unwinds through it
+    /// to a caller that keeps the host.
+    pub(super) fn in_inert_entry<T>(&mut self, commit: impl FnOnce(&mut Self) -> T) -> T {
+        self.inert_entry = true;
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| commit(self)));
+        self.inert_entry = false;
+        out.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    /// An advance whose commits changed no node ([`Host::commit_tree`]): no
+    /// layout unless a held height moved, but what layout keeps besides
+    /// boxes still follows the commits. A commit can change a list's data
+    /// without a node (an item's field no mounted row shows, an item past
+    /// the window): its metadata, which the presenter checks scroll and
+    /// measurement feedback against, is published, and its generation is
+    /// what the next layout judges row moves from (`judge_list_moves`, as
+    /// layout would have; its boxes queue nothing here). A whole layout
+    /// runs instead while one is owed (the last failed or did not run) or
+    /// withheld, while boxes wait in `pending_layout`, for fonts installed
+    /// since the last, and in a native content region, whose lists' next
+    /// snapshot only layout prepares (`native_prepare_candidate`).
+    pub(super) fn inert_layout(
+        &mut self,
+        batch: &mut Batch,
+        committed: bool,
+    ) -> Result<(), String> {
+        let fonts = self
+            .font_hook
+            .as_ref()
+            .is_some_and(|(_, _, installed)| self.runner.runtime_font_count() != *installed);
+        let owed = self.layout_owed || self.layout_withheld || !self.pending_layout.is_empty();
+        if owed || fonts || (committed && self.native_mode()) {
+            return self.layout(batch);
+        }
+        if !self.height_layout_if_needed(batch)? && committed {
+            if let Some(motion) = self.turn.motion {
+                (motion.list_moves)(self);
+            }
+            self.emit_collections(batch)?;
+        }
+        Ok(())
+    }
+
+    /// The lists' metadata, when it moved, after the runner has measured the
+    /// rows this layout settled (LLP 1010 §6.5).
+    pub(super) fn emit_collections(&mut self, batch: &mut Batch) -> Result<(), String> {
+        if !self.native_mode() {
+            self.runner
+                .measure_laid_out_rows()
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        let mut heads = self.runner.collections_shallow();
+        #[cfg(target_os = "macos")]
+        self.publish_section_tables(batch, &heads)?;
+        let collections = if self.native_mode() {
+            self.collection_heads = None;
+            self.native_collections_json()?
+        } else {
+            // Revisions cover rows, extent and corrections; the window also
+            // carries edge arming. A newer feedback sequence alone needs no
+            // snapshot or serialization.
+            for head in &mut heads {
+                head.scroll_sequence = 0;
+            }
+            if self.collection_heads.as_ref() == Some(&heads) {
+                return Ok(());
+            }
+            self.collection_heads = Some(heads);
+            self.runner.collections_json()
+        };
+        if collections != self.collections_json {
+            batch.collections("items", &collections);
+            self.collections_json = collections;
+        }
+        Ok(())
+    }
+}
+
+impl<D: DataSource> Host<D> {
+    /// Each root that does not clip publishes its `document_extent` as its
+    /// content, which the presenter's document scrolls: measured whenever
+    /// anything was laid out anew, since a box deep below a root may have
+    /// moved without the root.
+    fn emit_extents(&mut self, laid_out: bool, batch: &mut Batch) {
+        if !laid_out && !self.layout_withheld {
+            return;
+        }
+        let kernel = self.runner.kernel();
+        let extents: Vec<_> = kernel
+            .roots()
+            .into_iter()
+            .filter(|id| !self.native_protected_id(*id))
+            .filter_map(|id| kernel.node(id))
+            .filter(|n| {
+                n.props.str(PropId::SemanticTag) != Some("dialog")
+                    && n.props.str(PropId::Popover).is_none()
+                    && style::effective_overflow(n) == (Overflow::Visible, Overflow::Visible)
+            })
+            .map(|n| (n.id, document_extent(&n, kernel)))
+            .collect();
+        for (id, (w, h)) in extents {
+            let c = (0.0, 0.0, w, h);
+            let m = self.mirror.entry(id).or_default();
+            if self.layout_withheld || m.content != Some(c) {
+                m.content = Some(c);
+                batch.content_at(id, c, m.fit_height);
+            }
+        }
+    }
+
+    /// A `fit-content` route's extent (LLP 1075.003 §9.11): the height it
+    /// asks for laid out alone at its width, its own height left to its
+    /// content (`Kernel::fit_content_height`), so the sheet it sizes never
+    /// feeds back into it. A bottom cover is the sheet's safe area, which
+    /// UIKit adds below the detent itself: not counted.
+    ///
+    /// Measured when a node under the route was laid out anew (a row added
+    /// need not move the route's box or extent), or when its width,
+    /// resolved padding, border or cover changed (a block route's
+    /// percentage padding moves nothing it publishes); else the last
+    /// measure stands. A nested scroller of a fixed length height that did not
+    /// move holds what changes inside it, as it does in the trial.
+    fn emit_fitted(&mut self, visited: &[ViewId], moved: &IdSet<ViewId>, batch: &mut Batch) {
+        let kernel = self.runner.kernel();
+        self.fit_routes.retain(|(id, _)| kernel.node(*id).is_some());
+        if self.fit_routes.is_empty() {
+            return;
+        }
+        let mut refit: Vec<ViewId> = Vec::new();
+        for &id in visited {
+            let mut at = Some(id);
+            while let Some(node) = at.and_then(|a| kernel.node(a)) {
+                if self.fit_routes.iter().any(|(r, _)| *r == node.id) && !refit.contains(&node.id) {
+                    refit.push(node.id);
+                }
+                let overflow = style::effective_overflow(&node);
+                let scrolls = [overflow.0, overflow.1]
+                    .iter()
+                    .any(|o| matches!(o, Overflow::Scroll | Overflow::Auto));
+                if scrolls
+                    && matches!(node.style.height, exact_kernel::Dimension::Points(_))
+                    && !moved.contains(&node.id)
+                {
+                    break;
+                }
+                at = node.parent;
+            }
+        }
+        for i in 0..self.fit_routes.len() {
+            let (id, last) = self.fit_routes[i];
+            let kernel = self.runner.kernel_mut();
+            let Some(node) = kernel.node(id) else {
+                continue;
+            };
+            let key = node.key;
+            // The cover's bottom as layout pads it: none where the route's
+            // bottom-edge scroller takes it as UIKit's inset.
+            let cover = kernel.cover_bottom(key);
+            let (pl, pt, pr, pb) = kernel.layout_padding(key).unwrap_or_default();
+            let (bl, bt, br, bb) = kernel.resolved_border(key).unwrap_or_default();
+            let sig = [node.frame.width, pl, pt, pr, pb, bl, bt, br, bb, cover];
+            if !self.layout_withheld && !refit.contains(&id) && last == Some(sig) {
+                continue;
+            }
+            let overflow = style::effective_overflow(&node);
+            let scrolls = [overflow.0, overflow.1]
+                .iter()
+                .any(|o| matches!(o, Overflow::Scroll | Overflow::Auto));
+            let extent = scrolls.then(|| content_extent(&node, kernel));
+            self.runner.count_kernel_layout();
+            let height = self
+                .runner
+                .kernel_mut()
+                .fit_content_height(key)
+                .map(|h| (h - cover).max(0.0));
+            if height.is_some() {
+                self.fit_routes[i].1 = Some(sig);
+            }
+            let Some(c) = extent.or_else(|| height.map(|h| (0.0, 0.0, sig[0], h))) else {
+                continue;
+            };
+            let m = self.mirror.entry(id).or_default();
+            let fitted = height.or(m.fit_height);
+            if self.layout_withheld || m.fit_height != fitted || (scrolls && m.content != Some(c)) {
+                m.content = Some(c);
+                m.fit_height = fitted;
+                batch.content_at(id, c, m.fit_height);
+            }
+        }
+    }
+}
+
+/// Publish native editor geometry, or the CSS content box of a box with
+/// padding or a border and the padding layout resolved: what the presenter
+/// places content and insets by, so a sheet or a failed layout holds it with
+/// the frame (a style row is never held). A box with neither is its own
+/// content box and sends none, unless it is a native button whose author
+/// wrote a padding: which sides the author wrote is geometry too, held with
+/// the values, as a written `0` and an unsaid side inset its title apart.
+pub(super) fn published_content_box(
+    node: &NodeRef<'_>,
+    kernel: &Kernel,
+) -> Option<crate::batch::ContentBox> {
+    if let Some(rect) = node.field_content_rect() {
+        return Some(crate::batch::ContentBox {
+            rect,
+            padding: None,
+        });
+    }
+    let (x, y, width, height) = exact_kernel::svg::scene::content_box(kernel, node);
+    let f = node.frame;
+    let (left, top, right, bottom) = kernel.resolved_padding(node.key).unwrap_or_default();
+    let button = exact_kernel::ControlKind::of(node.node_type, node.props)
+        == Some(exact_kernel::ControlKind::Button);
+    // A list's row inset is a side the host places the title by too (LLP 1138).
+    let row = button && kernel.takes_row_inset(node.key);
+    let side = |id: exact_kernel::StyleId, value: f32, inset: bool| {
+        (!button || node.style.mask.has(id) || inset).then_some(value)
+    };
+    let padding = [
+        side(exact_kernel::StyleId::PaddingTop, top, false),
+        side(exact_kernel::StyleId::PaddingRight, right, row),
+        side(exact_kernel::StyleId::PaddingBottom, bottom, false),
+        side(exact_kernel::StyleId::PaddingLeft, left, row),
+    ];
+    let written = button && padding.iter().any(Option::is_some);
+    (written || x != 0.0 || y != 0.0 || width != f.width || height != f.height).then_some(
+        crate::batch::ContentBox {
+            rect: Frame {
+                x,
+                y,
+                width,
+                height,
+            },
+            padding: Some(padding),
+        },
+    )
+}
+
+/// What a root that does not clip adds to the document: its border box and
+/// every laid-out box below it, down to a box that clips or scrolls (whose
+/// own box counts, not what it holds), as a browser's viewport scrolls the
+/// root element's overflow (CSS Overflow 3 §2.2). The root's end padding is
+/// not added: the viewport is the scroll container, not the root. A box in
+/// another containing block, the top layer, an `svg`'s inside and the head
+/// are elsewhere. Scaled descendants include their transformed overflow and
+/// original border boxes. The presenter projects the root's own transform.
+pub(super) fn document_extent(root: &NodeRef<'_>, kernel: &Kernel) -> (f32, f32) {
+    if let Some(size) = scaled_content(root, kernel, false) {
+        return size;
+    }
+    let (x0, y0) = (root.frame.x, root.frame.y);
+    let (mut w, mut h) = (root.frame.width, root.frame.height);
+    let mut below = root.children();
+    while let Some(id) = below.pop() {
+        let Some(c) = kernel.node(id) else { continue };
+        let elsewhere = kernel.host_block(id).is_some()
+            || c.fixed_containing_block() == Some(exact_kernel::FixedContainingBlock::Viewport)
+            || c.node_type.is_svg_element()
+            || c.node_type.is_metadata()
+            || c.props.str(PropId::SemanticTag) == Some("dialog")
+            || c.props.str(PropId::Popover).is_some();
+        if elsewhere {
+            continue;
+        }
+        // An empty box adds nothing, as Chromium's rectangle union skips one; what it holds may.
+        if c.frame.width > 0.0 && c.frame.height > 0.0 {
+            w = w.max(c.frame.x - x0 + c.frame.width);
+            h = h.max(c.frame.y - y0 + c.frame.height);
+        }
+        if style::effective_overflow(&c) == (Overflow::Visible, Overflow::Visible) {
+            below.extend(c.children());
+        }
+    }
+    (w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact_kernel::{Op, PropId};
+    use exact_runner::{DataError, Value};
+
+    struct NoData;
+    impl DataSource for NoData {
+        fn query(&mut self, name: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(name.into()))
+        }
+    }
+    fn fixture() -> Host<NoData> {
+        let plan = contract::compile(r#"component App
+  view
+    box testId="root"
+      box testId="port" width=200 height=80 overflow-x="hidden" overflow-y="scroll" spellcheck="false"
+        text "short" testId="text"
+        input testId="field" value="abc"
+      text "unrelated" testId="other"
+"#).unwrap().encode();
+        Host::boot(
+            &plan,
+            NoData,
+            Box::new(exact_kernel::MonospaceMeasurer::default()),
+            900.,
+            700.,
+        )
+        .unwrap()
+        .0
+    }
+    #[test]
+    fn measured_layout_counts_actual_entries_and_stops_when_disabled() {
+        let mut h = fixture();
+        h.runner.measure(true, true);
+        h.runner.measure_kernel_layouts();
+        let read = |h: &Host<NoData>| {
+            let reply = exact_runner::perf::reply(&h.runner, "{}");
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap()["work"]["counts"]
+                ["kernelLayouts"]
+                .as_u64()
+                .unwrap()
+        };
+        let before = read(&h);
+        h.layout(&mut Batch::new()).unwrap();
+        assert_eq!(read(&h), before + h.runner.roots().len() as u64);
+        let before_trial = read(&h);
+        let root = h.runner.roots()[0];
+        let _ = h.measure_block(
+            root,
+            exact_kernel::HostBlock {
+                tactic: Default::default(),
+                width: exact_kernel::BlockAxis::Is(300.0),
+                height: exact_kernel::BlockAxis::AtMost(300.0),
+            },
+        );
+        assert_eq!(
+            read(&h),
+            before_trial + 1,
+            "trial layouts also enter the kernel"
+        );
+        h.runner.measure(false, false);
+        h.layout(&mut Batch::new()).unwrap();
+        assert!(exact_runner::perf::reply(&h.runner, "{}").contains("measures no work"));
+    }
+
+    fn id(host: &Host<NoData>, name: &str) -> ViewId {
+        let k = host.runner.kernel();
+        k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id
+    }
+    #[test]
+    fn ranks_follow_paint_facts_without_geometry_and_clear_to_zero() {
+        use exact_kernel::{StyleId, StyleProps, StyleValue};
+        fn opacity(id: ViewId, value: f64) -> Op {
+            let mut patch = StyleProps::default();
+            patch
+                .set_dynamic(StyleId::Opacity, &StyleValue::Number(value))
+                .unwrap();
+            Op::SetStyle {
+                id,
+                patch: Box::new(patch),
+            }
+        }
+        let mut host = fixture();
+        let root = id(&host, "root");
+        let other = id(&host, "other");
+        assert_eq!(host.ranks[&other], 0);
+        let frame = host.mirror[&other].frame;
+        let mut apply = |ops: &[Op]| {
+            let receipt = host.runner.kernel_mut().apply(0, 99, ops).unwrap();
+            host.commit(&[Timed { at_ms: 0., receipt }], None)
+        };
+        let raised = apply(&[opacity(other, 0.5)]);
+        assert!(
+            raised.contains(&format!("{{\"op\":\"rank\",\"id\":{other},\"rank\":1}}")),
+            "{raised}"
+        );
+        let cleared = apply(&[opacity(other, 1.)]);
+        assert!(
+            cleared.contains(&format!("{{\"op\":\"rank\",\"id\":{other},\"rank\":0}}")),
+            "{cleared}"
+        );
+        assert_eq!(host.mirror[&other].frame, frame);
+        let mut unchanged = Batch::new();
+        host.layout(&mut unchanged).unwrap();
+        assert!(!unchanged
+            .finish(None, false, 0., None)
+            .contains("\"op\":\"rank\""));
+        assert_eq!(host.ranks[&root], 1);
+        let receipt = host
+            .runner
+            .kernel_mut()
+            .apply(0, 100, &[Op::DestroyView { id: other }])
+            .unwrap();
+        host.commit(&[Timed { at_ms: 0., receipt }], None);
+        assert!(!host.ranks.contains_key(&other));
+    }
+
+    #[test]
+    fn ranks_follow_props_children_and_new_roots() {
+        let mut host = fixture();
+        let root = id(&host, "root");
+        let port = id(&host, "port");
+        let other = id(&host, "other");
+        let receipt = host
+            .runner
+            .kernel_mut()
+            .apply(
+                0,
+                99,
+                &[Op::SetProp {
+                    id: other,
+                    prop: PropId::BackgroundMaterial,
+                    value: "thin".into(),
+                }],
+            )
+            .unwrap();
+        let batch = host.commit(&[Timed { at_ms: 0., receipt }], None);
+        assert!(batch.contains(&format!("{{\"op\":\"rank\",\"id\":{other},\"rank\":1}}")));
+        let receipt = host
+            .runner
+            .kernel_mut()
+            .apply(
+                0,
+                100,
+                &[
+                    Op::SetChildren {
+                        id: root,
+                        children: vec![port],
+                    },
+                    Op::AttachRoot { id: other },
+                ],
+            )
+            .unwrap();
+        host.commit(&[Timed { at_ms: 0., receipt }], None);
+        assert_eq!(host.ranks[&other], 1);
+        // A plain box moved out of the tree then made a root changes rank
+        // even though it has no authored style or geometry change.
+        let receipt = host
+            .runner
+            .kernel_mut()
+            .apply(
+                0,
+                101,
+                &[
+                    Op::CreateView {
+                        id: 999,
+                        node_type: NodeType::View,
+                    },
+                    Op::SetChildren {
+                        id: root,
+                        children: vec![port, 999],
+                    },
+                ],
+            )
+            .unwrap();
+        host.commit(&[Timed { at_ms: 0., receipt }], None);
+        assert_eq!(host.ranks[&999], 0);
+        let receipt = host
+            .runner
+            .kernel_mut()
+            .apply(
+                0,
+                102,
+                &[
+                    Op::SetChildren {
+                        id: root,
+                        children: vec![port],
+                    },
+                    Op::AttachRoot { id: 999 },
+                ],
+            )
+            .unwrap();
+        let batch = host.commit(&[Timed { at_ms: 0., receipt }], None);
+        assert!(batch.contains("{\"op\":\"rank\",\"id\":999,\"rank\":1}"));
+    }
+
+    #[test]
+    fn ancestor_spelling_change_reaches_an_unmoved_editor() {
+        let mut host = fixture();
+        let port = id(&host, "port");
+        let field = id(&host, "field");
+        let frame = host.mirror[&field].frame;
+        assert_eq!(
+            host.mirror[&field]
+                .props
+                .get("spellcheck")
+                .map(String::as_str),
+            Some("false")
+        );
+        host.runner
+            .kernel_mut()
+            .apply(
+                0,
+                2,
+                &[Op::SetProp {
+                    id: port,
+                    prop: PropId::Spellcheck,
+                    value: "true".into(),
+                }],
+            )
+            .unwrap();
+        let mut batch = Batch::new();
+        host.update(port, &mut batch);
+        host.layout(&mut batch).unwrap();
+        assert_eq!(
+            host.mirror[&field]
+                .props
+                .get("spellcheck")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(host.mirror[&field].frame, frame);
+    }
+
+    #[test]
+    fn a_new_sibling_does_not_requeue_retained_subtrees_but_a_move_does() {
+        let mut host = fixture();
+        let root = id(&host, "root");
+        let port = id(&host, "port");
+        let field = id(&host, "field");
+        let field_key = host.runner.kernel().node(field).unwrap().key;
+        let added = 999;
+        let mut children = host.runner.kernel().node(root).unwrap().children();
+        children.push(added);
+        host.runner
+            .kernel_mut()
+            .apply(
+                0,
+                2,
+                &[
+                    Op::CreateView {
+                        id: added,
+                        node_type: NodeType::View,
+                    },
+                    Op::SetProp {
+                        id: added,
+                        prop: PropId::Spellcheck,
+                        value: "true".into(),
+                    },
+                    Op::SetChildren { id: root, children },
+                ],
+            )
+            .unwrap();
+        let mut batch = Batch::new();
+        host.create(added, &[], &mut batch);
+        host.emit_children(root, &mut batch);
+        assert!(!host.pending_layout.contains(&field_key));
+        host.layout(&mut batch).unwrap();
+
+        host.runner
+            .kernel_mut()
+            .apply(
+                0,
+                3,
+                &[Op::SetChildren {
+                    id: added,
+                    children: vec![field],
+                }],
+            )
+            .unwrap();
+        host.emit_children(port, &mut batch);
+        host.emit_children(added, &mut batch);
+        assert!(host.pending_layout.contains(&field_key));
+        host.layout(&mut batch).unwrap();
+        assert_eq!(
+            host.mirror[&field]
+                .props
+                .get("spellcheck")
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    /// LLP 1116: a padding that resolves only at layout reaches the
+    /// presenter as the kernel's content box, which a host reading the
+    /// authored rows could not compute: on a bare field, which places its
+    /// editor there, and on a box, whose paragraph or image goes there. A
+    /// resize that moves no frame still republishes it. A padding in points
+    /// is published too, the one source a sheet or a failed layout holds; a
+    /// box with no padding or border is its own content box and sends none.
+    #[test]
+    fn padding_resolved_at_layout_publishes_the_content_box() {
+        use exact_kernel::{StyleId, StyleProps, StyleValue};
+        let plan = contract::compile(
+            r#"component App
+  view
+    box testId="holder"
+      box testId="sized" box-sizing="border-box" width=100 height=50 padding-left="10%"
+      input testId="bare" appearance="none" value="abc" padding-top="min(10%, 20px)" border-width=2 border-style="solid"
+      box testId="pct" padding-top="10%"
+        text "inside"
+      box testId="points" padding=5
+"#,
+        )
+        .unwrap()
+        .encode();
+        let (mut host, boot) = Host::boot(
+            &plan,
+            NoData,
+            Box::new(exact_kernel::MonospaceMeasurer::default()),
+            400.,
+            700.,
+        )
+        .unwrap();
+        let rects = |batch: &str| -> std::collections::HashMap<u64, serde_json::Value> {
+            let json: serde_json::Value = serde_json::from_str(batch).unwrap();
+            json["ops"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|op| op["op"] == "fieldContent")
+                .map(|op| (op["id"].as_u64().unwrap(), op["rect"].clone()))
+                .collect()
+        };
+        let [bare, pct, sized, points, holder] =
+            ["bare", "pct", "sized", "points", "holder"].map(|name| u64::from(id(&host, name)));
+        let first = rects(&boot);
+        assert_eq!(first[&bare][1], 22.0, "border 2 + min(40, 20): {boot}");
+        assert_eq!(first[&pct][1], 40.0, "10% of 400: {boot}");
+        assert_eq!(first[&sized][0], 40.0, "10% of 400: {boot}");
+        assert_eq!(first[&points][0], 5.0, "{boot}");
+        assert!(!first.contains_key(&holder), "no padding, no box: {boot}");
+
+        let sized_frame = host.mirror[&(sized as ViewId)].frame;
+        let resized = host.resize(300., 700.);
+        let second = rects(&resized);
+        assert_eq!(host.mirror[&(sized as ViewId)].frame, sized_frame);
+        assert_eq!(
+            second[&sized][0], 30.0,
+            "unmoved, still republished: {resized}"
+        );
+        assert_eq!(second[&pct][1], 30.0, "{resized}");
+        assert_eq!(
+            host.mirror[&(bare as ViewId)]
+                .field_content
+                .as_deref()
+                .map(|c| c.rect.y),
+            Some(22.0),
+            "min(30, 20) is still 20"
+        );
+
+        let mut patch = StyleProps::default();
+        patch
+            .set_dynamic(StyleId::PaddingTop, &StyleValue::Number(30.))
+            .unwrap();
+        let receipt = host
+            .runner
+            .kernel_mut()
+            .apply(
+                0,
+                99,
+                &[Op::SetStyle {
+                    id: pct as ViewId,
+                    patch: Box::new(patch),
+                }],
+            )
+            .unwrap();
+        let cleared = host.commit(&[Timed { at_ms: 0., receipt }], None);
+        assert!(
+            !rects(&cleared).contains_key(&pct),
+            "30 points is the box 10% of 300 made: {cleared}"
+        );
+    }
+
+    /// A list growing in a column has the `flexGrows` its layout gives it,
+    /// and a commit that changes its rows leaves it: emitting the list's
+    /// props kept it, and no batch clears it to set it again.
+    #[test]
+    fn a_rows_change_leaves_a_growing_lists_derived_props() {
+        let plan = contract::compile(
+            r#"component App
+  state n = 2
+  action more
+    n = n + 1
+  view
+    column testId="root" display="flex" flex-direction="column" height=400
+      button testId="more" press=more
+        text "More"
+      list testId="list" flex=1 min-height=0
+        for i in range(n) key=i
+          text `${i}`
+"#,
+        )
+        .unwrap()
+        .encode();
+        let (mut h, boot) = Host::boot(
+            &plan,
+            NoData,
+            Box::new(exact_kernel::MonospaceMeasurer::default()),
+            400.,
+            400.,
+        )
+        .unwrap();
+        let list = id(&h, "list");
+        let grows = |batch: &str| {
+            let v: serde_json::Value = serde_json::from_str(batch).unwrap();
+            (v["ops"].as_array().cloned().unwrap_or_default().into_iter())
+                .filter(|op| op["id"] == list && op["op"] == "props")
+                .map(|op| (op["set"]["flexGrows"].clone(), op["clear"].to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert!(boot.contains("\"flexGrows\":\"true\""), "{boot}");
+        let more = id(&h, "more");
+        let batch = h.dispatch_at(more, exact_runner::Event::Press, h.engine().now() * 1000.);
+        assert!(batch.contains("\"op\":\"children\""), "{batch}");
+        assert!(
+            grows(&batch)
+                .iter()
+                .all(|(set, clear)| set.is_null() && !clear.contains("flexGrows")),
+            "{:?}",
+            grows(&batch)
+        );
+    }
+
+    /// No rank goes to an inline run, an SVG element or a button's title, at
+    /// boot or when an earlier node comes or goes: none is a view.
+    #[test]
+    fn no_rank_goes_to_a_node_without_a_view() {
+        let plan = contract::compile(
+            r#"component App
+  state shown = false
+  action flip()
+    shown = not shown
+  view
+    column
+      if shown
+        box height=10
+      text testId="paragraph"
+        for i in range(20) key=i
+          text `w${i} ` opacity=0.5
+      svg width=20 height=20 testId="svg"
+        circle cx=10 cy=10 r=5 opacity=0.5
+      button "flip" testId="flip" press=flip
+"#,
+        )
+        .unwrap()
+        .encode();
+        let (mut h, boot) = Host::boot(
+            &plan,
+            NoData,
+            Box::new(exact_kernel::MonospaceMeasurer::default()),
+            390.,
+            844.,
+        )
+        .unwrap();
+        let kernel = h.runner.kernel();
+        let flip = id(&h, "flip");
+        let viewless: Vec<ViewId> = [id(&h, "paragraph"), id(&h, "svg"), flip]
+            .into_iter()
+            .flat_map(|parent| kernel.node(parent).unwrap().children())
+            .collect();
+        assert_eq!(viewless.len(), 22);
+        let ranked = |batch: &str| {
+            let v: serde_json::Value = serde_json::from_str(batch).unwrap();
+            (v["ops"].as_array().cloned().unwrap_or_default().into_iter())
+                .filter(|op| op["op"] == "rank")
+                .filter_map(|op| op["id"].as_u64())
+                .filter(|id| viewless.contains(&(*id as ViewId)))
+                .count()
+        };
+        assert!(boot.contains("\"op\":\"rank\""), "{boot}");
+        assert_eq!(ranked(&boot), 0, "{boot}");
+        for at in [10., 20.] {
+            let batch = h.dispatch_at(flip, exact_runner::Event::Press, at);
+            assert_eq!(ranked(&batch), 0, "{batch}");
+        }
+        // A run taken out of its paragraph is a view, ranked as a new one
+        // each time it becomes one.
+        let column = h
+            .runner
+            .kernel()
+            .node(id(&h, "paragraph"))
+            .unwrap()
+            .parent
+            .unwrap();
+        let outer = h.runner.kernel().node(column).unwrap().children();
+        let runs = viewless[..20].to_vec();
+        let (run, rest) = (runs[0], runs[1..].to_vec());
+        let rank = format!("{{\"op\":\"rank\",\"id\":{run},\"rank\":1}}");
+        for (seq, out) in [(100, true), (101, false), (102, true)] {
+            let (inner, outer) = if out {
+                (rest.clone(), [vec![run], outer.clone()].concat())
+            } else {
+                (runs.clone(), outer.clone())
+            };
+            let paragraph = id(&h, "paragraph");
+            let receipt = h
+                .runner
+                .kernel_mut()
+                .apply(
+                    0,
+                    seq,
+                    &[
+                        Op::SetChildren {
+                            id: paragraph,
+                            children: inner,
+                        },
+                        Op::SetChildren {
+                            id: column,
+                            children: outer,
+                        },
+                    ],
+                )
+                .unwrap();
+            let batch = h.commit(&[Timed { at_ms: 0., receipt }], None);
+            assert_eq!(batch.contains(&rank), out, "{batch}");
+        }
+    }
+}

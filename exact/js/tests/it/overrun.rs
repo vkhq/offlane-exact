@@ -1,0 +1,418 @@
+//! A resource a turn over its budget refused is asked again (theme2's 18:06
+//! ruling; runner/src/runner/overrun.rs), over every hop a real app uses: the
+//! module in process (`Main`), on its own owner (`Worker`, the reply's
+//! envelope), and behind the mixed composer (its envelope). The fixture's
+//! `busy-once` runs over 100 ms of its own time the first time and answers at
+//! once after. Driven on the runner's own clock, never by wall sleeps.
+#![cfg(exact_js_engine)]
+use super::storage::{Root, APP, GRANTS, HBC};
+use exact_js::{Module, Placement};
+use exact_kernel::Kernel;
+use exact_plan::{Plan, Value};
+use exact_runner::{DataError, DataSource, Dispatch, Reply, Runner, Store, Work};
+
+/// The resource, with a placeholder when `stand_in` (a worker's answers come later, and so would a
+/// placeholder's: it has none).
+fn plan_with(stand_in: bool) -> Plan {
+    let placeholder = if stand_in {
+        r#" else work("placeholder", "")"#
+    } else {
+        ""
+    };
+    contract::compile(&format!(
+        "shape Result\n  text: string\ncomponent App\n  resource r = work(\"busy-once\", \"x\") as shape Result{placeholder}\n  view\n    text r.text testId=\"r\"\n"
+    ))
+    .unwrap()
+}
+
+fn plan() -> Plan {
+    plan_with(true)
+}
+
+fn module(root: &Root) -> Module {
+    let mut m = Module::new(HBC.to_vec(), APP, GRANTS);
+    m.set_budget_ms(100.0);
+    m.configure_storage(
+        root.0.join("data"),
+        root.0.join("cache"),
+        root.0.join("tmp"),
+    )
+    .unwrap();
+    m
+}
+
+/// Every request the runner hands out run through its source's dispatch, the
+/// reply fulfilled, until none is left; what each reply that crossed a turn's
+/// envelope decodes to on the runner's side, in order.
+fn drive<D: DataSource>(r: &mut Runner<D>) -> Vec<String> {
+    let mut decoded = Vec::new();
+    for _ in 0..20 {
+        let requests = r.take_requests();
+        if requests.is_empty() {
+            return decoded;
+        }
+        for request in requests {
+            let token = request.request.continuation.expect("a turn's continuation");
+            let outcome = match r.dispatch_work(token) {
+                Dispatch::Run(Work::Now(work)) => std::thread::spawn(work).join().unwrap(),
+                Dispatch::Run(Work::Later(work)) => {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    work(Reply::new(move |outcome| {
+                        let _ = tx.send(outcome);
+                    }));
+                    rx.recv_timeout(std::time::Duration::from_secs(60))
+                        .expect("the turn replied")
+                }
+                _ => panic!("a turn to run"),
+            };
+            if exact_data::envelope::is_turn(&outcome) {
+                let mut store = Store::new(GRANTS, []);
+                let reply =
+                    exact_data::envelope::apply(outcome.clone(), &mut store, &mut Vec::new());
+                decoded.push(match reply {
+                    Err(DataError::Overrun(_)) => "Overrun".to_string(),
+                    Err(e) => format!("{e:?}"),
+                    Ok(_) => "an answer".to_string(),
+                });
+            }
+            r.fulfill(request.ticket, outcome).unwrap();
+        }
+    }
+    decoded
+}
+
+fn text<D: DataSource>(r: &Runner<D>) -> String {
+    match r.resource("r") {
+        Some(Value::Record(fields)) => fields[0].as_str().unwrap_or("").to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Booted, its first answer over budget, then asked again at 250 ms. Over an
+/// envelope (`crosses`), the refusal decodes as `Overrun` on the far side.
+fn asks_again<D: DataSource>(mut r: Runner<D>, hop: &str, crosses: bool) {
+    let decoded = drive(&mut r);
+    let want: &[&str] = if crosses { &["Overrun"] } else { &[] };
+    assert_eq!(decoded, want, "{hop}: what crossed the envelope");
+    let journal: Vec<String> = r.journal().map(str::to_owned).collect();
+    assert!(
+        journal
+            .iter()
+            .any(|l| l.contains("resource r:") && l.contains("asked again in 250 ms (1 of 2)")),
+        "{hop}: {journal:?}"
+    );
+    assert!(
+        r.failed_resources().is_empty(),
+        "{hop}: no failure shows while it waits"
+    );
+    assert!(
+        r.has_pending() || text(&r) != "answered",
+        "{hop}: it waits as an ask in flight"
+    );
+    let t0 = r.now_ms();
+    r.advance(t0 + 250.).unwrap();
+    let decoded = drive(&mut r);
+    let want: &[&str] = if crosses { &["an answer"] } else { &[] };
+    assert_eq!(decoded, want, "{hop}: the re-ask's reply");
+    assert_eq!(text(&r), "answered", "{hop}: asked again, and answered");
+    assert!(r.failed_resources().is_empty(), "{hop}");
+    assert_eq!(r.timer_due_ms(), None, "{hop}: nothing left to ask");
+}
+
+#[test]
+fn an_overrun_is_asked_again_in_process() {
+    let root = Root::new();
+    let plan = plan();
+    let mut m = module(&root);
+    m.bind(&plan);
+    m.activate().unwrap();
+    let r = Runner::boot(plan, m, Kernel::with_monospace(), Default::default(), "/").unwrap();
+    asks_again(r, "in process", false);
+}
+
+#[test]
+fn an_overrun_is_asked_again_from_a_worker() {
+    let root = Root::new();
+    let plan = plan_with(false);
+    let mut m = module(&root).placed(Placement::Worker);
+    m.bind(&plan);
+    m.activate().unwrap();
+    let r = Runner::boot(plan, m, Kernel::with_monospace(), Default::default(), "/").unwrap();
+    asks_again(r, "worker", true);
+}
+
+/// A Rust child for the mixed composer: it answers nothing here, but keeps a
+/// secret the module keeps too, on a worker, so the two are one ordered set and
+/// the module's `Main` turns cross the composer's envelope.
+struct Quiet;
+impl DataSource for Quiet {
+    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+        Err(DataError::UnknownSource(source.into()))
+    }
+    fn app_id(&self) -> &str {
+        APP
+    }
+    fn grants(&self) -> &str {
+        "secret.keep session\n"
+    }
+}
+
+#[test]
+fn an_overrun_is_asked_again_behind_the_mixed_composer() {
+    let root = Root::new();
+    // (the set's placement is a worker's: a worker's answers come later, and so would a
+    // placeholder's)
+    let plan = plan_with(false);
+    let quiet = exact_data::Placed::new(Quiet, Placement::Worker);
+    let mut mixed =
+        exact_data::Mixed::new(module(&root).placed(Placement::Main), quiet, &["work"], &[])
+            .unwrap();
+    mixed.bind(&plan);
+    mixed.activate().unwrap();
+    let r = Runner::boot(
+        plan,
+        mixed,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    asks_again(r, "mixed", true);
+}
+
+/// A mutation's turn over its budget is never asked again (LLP 1041 D2: its
+/// earlier turns may have had effects): its send fails, and nothing more runs.
+#[test]
+fn a_mutations_overrun_is_not_asked_again() {
+    let root = Root::new();
+    let plan = super::storage::plan();
+    let mut m = module(&root);
+    m.bind(&plan);
+    m.activate().unwrap();
+    let mut r = Runner::boot(plan, m, Kernel::with_monospace(), Default::default(), "/").unwrap();
+    r.measure(true, false);
+    r.data()
+        .set_turn_step(std::time::Duration::from_millis(150));
+    r.act("invoke", vec![Value::str("busy"), Value::str("1")])
+        .unwrap();
+    drive(&mut r);
+    assert!(r.take_alerts().iter().any(|line| {
+        line.contains("mutation output") && line.contains("work") && line.contains("100 ms budget")
+    }));
+    let journal: Vec<String> = r.journal().map(str::to_owned).collect();
+    assert!(
+        !journal.iter().any(|l| l.contains("asked again in")),
+        "{journal:?}"
+    );
+    let t0 = r.now_ms();
+    r.advance(t0 + 5_000.).unwrap();
+    assert!(r.take_requests().is_empty(), "nothing asked again");
+    assert_eq!(r.timer_due_ms(), None);
+    assert!(!r.journal().any(|l| l.contains("asked again in")));
+}
+
+#[test]
+fn an_overrun_first_turn_releases_its_fetch_before_the_retry() {
+    use exact_runner::{Outcome, Response};
+    use std::time::Duration;
+    let grants = "net.fetch https://outlive.test\nnet.fetch local-network development\nsecret.keep outlive.token\n";
+    for mode in ["flag", "memo"] {
+        let plan = contract::compile(&format!(
+            "component App\n  state go = false\n  resource r = guarded(go, \"{mode}\") as shape string\n  resource cleanup = cleanup() as shape string\n  action start\n    go = true\n  view\n    text r\n"
+        )).unwrap();
+        let mut module = Module::loaded(
+            include_bytes!(concat!(env!("OUT_DIR"), "/outlive.hbc")).to_vec(),
+            "test.outlive",
+            grants,
+        )
+        .unwrap();
+        module.set_turn_step(Duration::from_millis(1));
+        let mut r = Runner::boot(
+            plan,
+            module,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        r.data().set_turn_step(Duration::from_millis(150));
+        r.act("start", vec![]).unwrap();
+        assert_eq!(r.data().overruns(), 1, "{mode}");
+        assert!(r.take_requests().is_empty());
+        assert_eq!(r.data().calls_open(), Some(0), "{mode}: the call is let go");
+        assert_eq!(r.data().unsent(), 0, "{mode}: its request is withdrawn");
+        r.data().set_turn_step(Duration::from_millis(1));
+        assert_eq!(
+            r.data().query("cleanup", &[]).unwrap(),
+            Value::str("false/true/Aborted")
+        );
+        r.advance(250.0).unwrap();
+        let requests = r.take_requests();
+        assert_eq!(requests.len(), 1, "{mode}: the retry fetches");
+        assert_eq!(requests[0].request.url, "https://outlive.test/guarded");
+        r.fulfill(
+            requests[0].ticket,
+            Outcome::Response(Response {
+                status: 200,
+                headers: vec![],
+                body: b"DATA".to_vec(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(r.resource("r"), Some(&Value::str("DATA")));
+        assert!(r.pending().is_empty());
+        assert_eq!(r.data().calls_open(), Some(0));
+        assert_eq!(r.data().unsent(), 0);
+    }
+}
+
+/// #2654: wall time while the runner's page is backgrounded or frozen does not
+/// count against a turn's wall backstop (even when the plan does not read
+/// `exactPage()`), while a foreground wait past ten budgets is still refused.
+#[test]
+fn a_backgrounded_turn_is_not_refused_by_the_wall_backstop() {
+    use exact_runner::Page;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let result_text = |r: &Runner<exact_data::Placed<Module>>| -> Option<String> {
+        let k = r.kernel();
+        let key = *k.find_by_test_id("result").first()?;
+        let node = k.node_by_key(key)?;
+        node.props
+            .str(exact_kernel::PropId::Text)
+            .map(str::to_owned)
+    };
+    let bg_page = Page {
+        hidden: true,
+        frozen: true,
+        ..Page::default()
+    };
+
+    for placement in [Placement::Main, Placement::Worker] {
+        let root = Root::new();
+        let plan = super::storage::plan();
+        let mut m = module(&root);
+        // 5 ms CPU budget -> 50 ms wall backstop; a 90 ms sleep costs ~0 ms CPU.
+        m.set_budget_ms(5.0);
+        let mut placed = m.placed(placement);
+        let slot = placed.native().unwrap();
+        slot.host(Some(Arc::new(|_, _| {})));
+        slot.host_call(Some(Arc::new(|body: &[u8]| {
+            std::thread::sleep(Duration::from_millis(90));
+            let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let text = v["value"].as_str().unwrap_or("");
+            Ok(serde_json::json!({ "text": text }).to_string().into_bytes())
+        })));
+        placed.bind(&plan);
+        placed.activate().unwrap();
+        let mut r = Runner::boot(
+            plan,
+            placed,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        r.measure(true, false);
+
+        // Foreground: 90 ms wait past the 50 ms wall backstop is refused.
+        r.act(
+            "invoke",
+            vec![Value::str("await-saving-native"), Value::str("fg")],
+        )
+        .unwrap();
+        drive(&mut r);
+        let alerts = r.take_alerts();
+        assert!(
+            alerts
+                .iter()
+                .any(|l| l.contains("waited") && l.contains("over the 50 ms")),
+            "{placement:?} foreground should trip wall backstop: {alerts:?}"
+        );
+
+        // Backgrounded/frozen: the same 90 ms wait (with ~0 ms CPU) succeeds.
+        r.set_page(bg_page).unwrap();
+        r.act(
+            "invoke",
+            vec![Value::str("await-saving-native"), Value::str("bg")],
+        )
+        .unwrap();
+        drive(&mut r);
+        let alerts = r.take_alerts();
+        assert!(
+            alerts.is_empty(),
+            "{placement:?} backgrounded turn should not trip wall backstop: {alerts:?}"
+        );
+        assert_eq!(
+            result_text(&r).as_deref(),
+            Some("bg"),
+            "{placement:?} backgrounded turn committed its answer"
+        );
+        r.set_page(Page::default()).unwrap();
+    }
+
+    // Worker turn started in foreground, then transitioned to background mid-turn
+    // (as on iOS when didEnterBackground fires before the OS suspends the process).
+    let root = Root::new();
+    let plan = super::storage::plan();
+    let mut m = module(&root);
+    m.set_budget_ms(5.0);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (bg_done_tx, bg_done_rx) = mpsc::channel();
+    let bg_done_rx = std::sync::Mutex::new(bg_done_rx);
+    let mut placed = m.placed(Placement::Worker);
+    let slot = placed.native().unwrap();
+    slot.host(Some(Arc::new(|_, _| {})));
+    slot.host_call(Some(Arc::new(move |body: &[u8]| {
+        let _ = entered_tx.send(());
+        let _ = bg_done_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(90));
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let text = v["value"].as_str().unwrap_or("");
+        Ok(serde_json::json!({ "text": text }).to_string().into_bytes())
+    })));
+    placed.bind(&plan);
+    placed.activate().unwrap();
+    let mut r = Runner::boot(
+        plan,
+        placed,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    r.measure(true, false);
+    r.act(
+        "invoke",
+        vec![Value::str("await-saving-native"), Value::str("mid")],
+    )
+    .unwrap();
+    let req = r.take_requests().pop().expect("worker request");
+    let token = req.request.continuation.expect("continuation");
+    let Dispatch::Run(Work::Later(work)) = r.dispatch_work(token) else {
+        panic!("expected worker turn");
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    work(Reply::new(move |outcome| {
+        let _ = reply_tx.send(outcome);
+    }));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker entered host_call");
+    r.set_page(bg_page).unwrap();
+    let _ = bg_done_tx.send(());
+    let outcome = reply_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker replied");
+    r.fulfill(req.ticket, outcome).unwrap();
+    drive(&mut r);
+    assert!(
+        r.take_alerts().is_empty(),
+        "mid-turn background transition should exclude suspended wall time"
+    );
+    assert_eq!(result_text(&r).as_deref(), Some("mid"));
+}

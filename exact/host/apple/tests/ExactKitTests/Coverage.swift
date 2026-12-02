@@ -1,0 +1,86 @@
+import Foundation
+import XCTest
+@testable import ExactKit
+
+/// A prerequisite this run lacks (a built module, a font, Metal, a scene):
+/// thrown, a skip that names it, and under EXACT_REQUIRED=1, which the async
+/// lane sets (scripts/coverage.mjs; forwarded by build.mjs as
+/// TEST_RUNNER_EXACT_REQUIRED), a failure, so a lane run cannot pass having
+/// skipped what it tests. A test that does not apply here (an OS version)
+/// still throws `XCTSkip` itself.
+func missing(_ kind: String, _ why: String) -> Error {
+    let message = "missing \(kind): \(why)"
+    return ProcessInfo.processInfo.environment["EXACT_REQUIRED"] == "1" ? MissingPrerequisite(message: message) : XCTSkip(message)
+}
+
+struct MissingPrerequisite: Error, CustomStringConvertible {
+    let message: String
+    var description: String { "\(message) (EXACT_REQUIRED=1)" }
+}
+
+/// For a test that needs Caltrain's archive: its plan calls Caltrain's data
+/// functions (`stations`, `nextTrains`) or it drives Caltrain's own plan.
+/// `build.mjs --test` links Caltrain's archive by default; with another app's,
+/// the test does not apply, so it skips even under EXACT_REQUIRED.
+func caltrainArchive() throws {
+    #if !EXACT_LINKS_CALTRAIN
+    throw XCTSkip("n/a: needs Caltrain's archive, and this run links another app's (`bun host/apple/build.mjs --test caltrain-apple` links it)")
+    #endif
+}
+
+/// A fixture's plan, compiled from `scripts/fixtures/<name>.contract` at this commit by
+/// `build.mjs --test` and named in `EXACT_<KEY>_PLAN`.
+func fixturePlan(_ key: String) throws -> Data {
+    guard let path = ProcessInfo.processInfo.environment["EXACT_\(key)_PLAN"] else {
+        throw missing("fixture", "no EXACT_\(key)_PLAN: build.mjs --test compiles the fixtures in scripts/fixtures")
+    }
+    return try Data(contentsOf: URL(fileURLWithPath: path))
+}
+
+extension XCTestCase {
+    /// Sessions made until this test ends sample their frames from boot, as one the agent launched under its clock
+    /// does (`FrameSampler.atBoot`); any other samples only while a recording runs (LLP 1079 D3).
+    func sampleFramesFromBoot() {
+        let atBoot = FrameSampler.atBoot
+        FrameSampler.atBoot = true
+        addTeardownBlock { FrameSampler.atBoot = atBoot }
+    }
+}
+
+#if os(iOS)
+@testable import ExactKit
+import UIKit
+
+/// Require the same foreground eligibility as a real touch's aim.
+func requireFront(_ window: UIWindow?) throws {
+    if let refusal = Agent.frontRefusal(window) { throw missing("foreground", refusal) }
+}
+
+/// The keys in a test process. An app makes its window and its first `ExactView` before its keys first show; a test
+/// process makes a window for each test, so a test's window can come after another test's keys.
+enum TestKeys {
+    /// Whether the keys have shown in this process
+    nonisolated(unsafe) static var shown = false
+
+    /// From `installTestComposition`, as the bundle loads: the watch an app's first `ExactView` starts, and the note
+    /// that the keys have shown
+    static func install() {
+        KeyboardWindow.watch()
+        NotificationCenter.default.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: nil) { _ in shown = true }
+    }
+}
+
+extension XCTestCase {
+    /// Wait for the hosted test app's scene to connect before checking its prerequisites.
+    func hostedWindowScene() -> UIWindowScene? {
+        MainActor.assumeIsolated {
+            func connected() -> UIWindowScene? {
+                UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            }
+            guard Bundle.main.object(forInfoDictionaryKey: "UIApplicationSceneManifest") != nil else { return connected() }
+            waitFor("the hosted test app's scene to connect", cap: 5, onFailure: { print($0) }) { connected() != nil }
+            return connected()
+        }
+    }
+}
+#endif

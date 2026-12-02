@@ -1,0 +1,63 @@
+// A scroll container's place across a batch on AppKit: a `scrollFollowEnd`
+// container at its end stays there (LLP 1001); anywhere else above the start,
+// CSS scroll anchoring keeps the visible content still (`ScrollAnchoring`).
+// The presenter calls `captureScrollPosition` before a batch and
+// `restoreScrollPosition` after its layout; an explicit `scrollTop` then wins.
+#if os(macOS)
+import AppKit
+
+extension NodeView {
+    func captureScrollPosition(focused: @autoclosure () -> NodeView?) {
+        beforeLayoutScroll = scroll.map { CGPoint(x: $0.contentView.bounds.minX - $0.contentShift.x, y: $0.contentView.bounds.minY - $0.contentShift.y) }
+        followedScroll = nil
+        scrollAnchor = nil
+        // A hidden (`display: none`) follower is left to `hiddenScroll`, which
+        // puts its offset back when the box returns.
+        guard let sv = scroll, let doc = sv.documentView, hasScrollLayoutBox else { return }
+        let top = sv.contentView.bounds.minY
+        if props["scrollFollowEnd"] == "true" {
+            let maximum = max(0, doc.bounds.height - sv.contentView.bounds.height)
+            followedScroll = (top, top >= maximum - 1)
+            if top >= maximum - 1 { return }
+        }
+        // No anchor at the scroll origin (spec §2.2): content inserted there shows.
+        guard sv.contentShift.y > 0 ? top - sv.contentShift.y < -0.5 : top > 0 else { return }
+        scrollAnchor = ScrollAnchoring.anchor(in: self, space: doc, port: doc.convert(sv.contentView.bounds, from: sv.contentView), focused: focused())
+    }
+
+    /// `authored`: the batch asks for a scroll of it (a `scrollIntoView` of
+    /// something in it, which comes after the batch, or a `scrollTop` write).
+    func restoreScrollPosition(authored: Bool = false) {
+        defer { followedScroll = nil; scrollAnchor = nil }
+        guard let sv = scroll, let doc = sv.documentView else { return }
+        let maximum = max(0, doc.bounds.height - sv.contentView.bounds.height)
+        var y: CGFloat
+        if props["scrollFollowEnd"] == "true", followedScroll?.end ?? true {
+            // The app's scroll owns the offset until it settles: one the batch
+            // asks for, a reveal or a smooth `scrollTop` write under way. The
+            // end is not followed meanwhile, `scrollFollowEnd` turning true
+            // included, and after only where it rests at the end (LLP 1070.000 §15).
+            if authored || scrollEnd?.elementAnimation != nil { return }
+            // Past the end, the rubber band settles there itself (`CollectionHost.leavesRubberBand`).
+            if sv.contentView.bounds.minY > maximum + 0.5 { return }
+            y = maximum
+        } else {
+            let top = followedScroll?.top ?? beforeLayoutScroll.map { $0.y + sv.contentShift.y } ?? sv.contentView.bounds.minY
+            let shift = scrollAnchor.flatMap { anchor in
+                ScrollAnchoring.shift(of: anchor, in: self, space: doc, changes: presenter?.anchorChanges ?? .init(),
+                                      live: { [weak self] in self?.presenter?.views[$0.id] === $0 })
+            }
+            // A plain scroller is written only when its anchor moved: never in
+            // the middle of a rubber band or a smooth scroll it has no reason
+            // to touch. Without an anchor it keeps its numeric offset, as
+            // AppKit left it; a followed one is put back where it was.
+            guard (shift ?? 0) != 0 || followedScroll != nil else { return }
+            y = ScrollAnchoring.adjusted(top: top, before: 0, after: shift ?? 0, minimum: 0, maximum: maximum)
+        }
+        if sv.contentView.bounds.minY != y {
+            sv.contentView.scroll(to: NSPoint(x: sv.contentView.bounds.minX, y: y))
+            sv.reflectScrolledClipView(sv.contentView)
+        }
+    }
+}
+#endif

@@ -1,0 +1,392 @@
+// Paragraph input/AX projection. The run table owns identity; native elements
+// are created only when accessibility requests them, never when mounting text.
+import CoreText
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
+extension Presenter {
+    func hoverInline(_ id: UInt32?) {
+        inlineHoverTransition &+= 1
+        let generation = inlineHoverTransition
+        let next = id.flatMap { inlineEnabled($0) ? $0 : nil }
+        guard next != hoveredInline else { return }
+        let old = hoveredInline
+        hoveredInline = nil
+        if let old, inlineText(old) != nil { onHover?(old, false) }
+        // Only an admitted enter is hovered. A boundary callback that installs
+        // another hit path supersedes this transition, including an empty one.
+        guard inlineHoverTransition == generation else { return }
+        if let next, inlineEnabled(next) {
+            #if !os(macOS)
+            if let old = hovered { hover(old, false) }
+            #endif
+            guard inlineHoverTransition == generation else { return }
+            hoveredInline = next
+            onHover?(next, true)
+        }
+    }
+}
+
+extension NodeView {
+    func updateInlineInteraction() {
+        #if os(macOS)
+        syncHoverTracking()
+        needsDisplay = true
+        #else
+        #if !os(tvOS)
+        if inlineText.contains(where: { $0.handlers.contains("hover") }), hoverRecognizer == nil {
+            let gesture = UIHoverGestureRecognizer(target: self, action: #selector(hovering(_:)))
+            gesture.delaysTouchesBegan = false; gesture.delaysTouchesEnded = false; gesture.cancelsTouchesInView = false
+            addGestureRecognizer(gesture); hoverRecognizer = gesture
+        }
+        #endif
+        if !canRasterText { setNeedsDisplay() }
+        #endif
+    }
+    // Accessibility needs the source, not a colour-resolved layout specification.
+    package var paragraphText: String {
+        props["text"] ?? inlineText.lazy.filter(\.paints).map(\.text).joined()
+    }
+    /// What is spoken: hidden inline runs are omitted. `paragraphText` stays
+    /// the source, which selection still reads.
+    var visibleParagraphText: String {
+        // A Markdown text reads as its words (`accessibleText`), not its source.
+        if props["markup"] == "markdown", props["text"] != nil { return accessibleText }
+        guard !inlineText.isEmpty else { return paragraphText }
+        return inlineText.filter { $0.paints && ($0.lightRun.box != nil || !$0.run(dark: drawsDark).hidden) }.map(\.spoken).joined()
+    }
+
+    /// `text`, the slice of this paragraph's shaped text (`paragraphSpec`)
+    /// from UTF-16 offset `start`, as it is copied: each image's U+FFFC its
+    /// `aria-label` (LLP 1011.002 D4), omitting atom icons, their joiners, and
+    /// synthetic soft hyphens inserted by automatic hyphenation.
+    package func copiedText(_ text: String, from start: Int) -> String {
+        let spec = paragraphSpec()
+        let runs = spec.runs, inserted = spec.source.inserted
+        let hasBoxes = runs.contains(where: { $0.box != nil })
+        guard hasBoxes || !inserted.isEmpty else { return text }
+        let slice = NSMutableString(string: text)
+        let selection = NSRange(location: start, length: slice.length)
+        var replacements: [(NSRange, String)] = []
+        if hasBoxes {
+            var labels = inlineText.filter { $0.lightRun.box != nil }.map(\.spoken).makeIterator()
+            var at = 0
+            for run in runs {
+                defer { at += run.text.utf16.count }
+                guard run.box != nil else { continue }
+                let label = run.atomIcon == nil ? labels.next() ?? "" : ""
+                // The two joiners belong to the icon, not to the authored label.
+                let extent = run.atomIcon == nil ? NSRange(location: at, length: 1) : NSRange(location: at - 1, length: 3)
+                let overlap = NSIntersectionRange(selection, extent)
+                if overlap.length > 0 { replacements.append((NSRange(location: overlap.location - start, length: overlap.length), label)) }
+            }
+        }
+        let end = NSMaxRange(selection)
+        for at in inserted where at >= start && at < end {
+            replacements.append((NSRange(location: at - start, length: 1), ""))
+        }
+        guard !replacements.isEmpty else { return text }
+        replacements.sort { $0.0.location > $1.0.location }
+        for (range, label) in replacements { slice.replaceCharacters(in: range, with: label) }
+        return slice as String
+    }
+
+    func visibleInlineText(in range: NSRange, source: NSString) -> String {
+        inlineText.filter { $0.paints && !$0.run(dark: drawsDark).hidden }.compactMap { run in
+            let visible = NSIntersectionRange(run.range, range)
+            return visible.length > 0 ? source.substring(with: visible) : nil
+        }.joined()
+    }
+    /// A heading's level, 1–6, which is what assistive technology is told:
+    /// its `aria-level`, else ARIA's default 2 (LLP 1115 D3 styles it as
+    /// level 2 too). Only a text with `role="heading"` is a heading: an
+    /// `aria-level` alone is not one, on any host (LLP 1115.000 D12.5,
+    /// the kernel's `Props::heading`); nil for any other text.
+    var headingLevel: Int? {
+        guard props["accessibilityRole"] == "heading" else { return nil }
+        if let level = Int(props["accessibilityHeadingLevel"] ?? ""), (1...6).contains(level) { return level }
+        return 2
+    }
+    /// A heading by its role, which is what the iOS bar takes for a route's
+    /// title: an `aria-level` with no `role="heading"` is not one there (LLP
+    /// 1115.000 D12.5), as it has no heading style on any host.
+    package var isHeading: Bool { isParagraph && props["accessibilityRole"] == "heading" }
+    /// @ref LLP 1116.019 — what a labelled text shows, as its value: an
+    /// `aria-label` names the text, and the words it shows are still spoken
+    /// after the name, as a hand-built readout's `accessibilityLabel` and
+    /// `accessibilityValue` are ("Elapsed time, 1:05.32"). Nil without a
+    /// label, or where the label is the same words.
+    var spokenValue: String? {
+        guard let label = props["accessibilityLabel"], !label.isEmpty else { return nil }
+        let shown = visibleParagraphText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return shown.isEmpty || shown == label ? nil : shown
+    }
+    func updateTextAccessibility() {
+        guard isParagraph else { return }
+        let label = props["accessibilityLabel"] ?? visibleParagraphText
+        #if os(macOS)
+        // A live-region or dialog role is a group holding these words (`updateRoleAccessibility`).
+        guard groupSubrole == nil else { setAccessibilityElement(true); lastAccessibilityWrite.text = nil; return }
+        // Each AppKit setter asks the view for its attribute names, and a
+        // list's scroll rewrites every paragraph it rebinds or makes: what
+        // is written again only differs. `updateRoleAccessibility` and a
+        // label of the props' forget what was written when they write over it.
+        let level = headingLevel
+        let written = TextAccessibilityWrite(heading: level, value: level == nil ? spokenValue ?? label : nil, label: label)
+        let last = lastAccessibilityWrite.text
+        guard last != written else { return }
+        // A paragraph rebound to another item (a list's row) keeps its role: only its words are written.
+        let role = last == nil || (last?.heading == nil) != (level == nil)
+        if role {
+            setAccessibilityElement(true)
+            if accessibilitySubrole() != nil { setAccessibilitySubrole(nil) }
+        }
+        if let level {
+            // The heading role WebKit exposes (AppKit's constant from macOS
+            // 26), its level the value, as a `<h1>`–`<h6>` has on the web.
+            if role { setAccessibilityRole(NSAccessibility.Role(rawValue: "AXHeading")) }
+            if role || last?.heading != level { setAccessibilityValue(level) }
+        } else {
+            if role { setAccessibilityRole(.staticText) }
+            if role || last?.value != written.value { setAccessibilityValue(written.value) }
+        }
+        if role || last?.label != label { setAccessibilityLabel(label) }
+        lastAccessibilityWrite.text = written
+        #else
+        // UIKit does not visit a container's children when it is itself an
+        // accessibility element. Expose the paragraph plus its link/atom targets.
+        // An image in the text is read in its words (LLP 1011.002 D4): no run of its own.
+        let hasInline = inlineText.contains { run in
+            run.lightRun.box == nil && (!(run.props["href"] ?? "").isEmpty || !run.handlers.isEmpty || run.props["accessibilityLabel"] != nil
+                || ["link", "button"].contains(run.props["accessibilityRole"] ?? "")
+                || run.props["accessibilityActions"] != nil && hasReferencedAction(from: run.id))
+        }
+        isAccessibilityElement = !hasInline && !hasReaderAtoms
+        accessibilityTraits.insert(.staticText)
+        // A heading says so, as on the web and macOS (found by `tree --ax` parity, LLP 1080.002).
+        if headingLevel != nil { accessibilityTraits.insert(.header) } else { accessibilityTraits.remove(.header) }
+        accessibilityLabel = label
+        accessibilityValue = spokenValue
+        #endif
+    }
+    func textAccessibilityChildren() -> [Any]? {
+        #if os(macOS)
+        // Made at the first ask and kept until the runs change (`inlineText`):
+        // an element made per ask is invalid to another process, VoiceOver
+        // included, as it is in a hand-built view (X78). A group-role
+        // paragraph's words are kept the same way, and made again when it
+        // becomes or stops being a group or, with no runs, its text changes.
+        let key = inlineAccessibilityKey
+        let children: [NSAccessibilityElement]
+        let actionRuns = presenter?.chrome.inlineActionOwners.contains(id) == true ? interactiveRuns.map(\.id) : []
+        if let kept = inlineAccessibility, kept.key == key, kept.actionRuns == actionRuns { children = kept.elements } else {
+            children = key == nil ? (inlineElements() + readerAtomElements()) : groupElements()
+            inlineAccessibility = (key, actionRuns, children)
+        }
+        return children.isEmpty && key == nil ? nil : children
+        #else
+        let children: [Any] = inlineElements() + readerAtomElements()
+        guard !children.isEmpty else { return nil }
+        let paragraph = ParagraphAccessibility(owner: self)
+        paragraph.accessibilityLabel = props["accessibilityLabel"] ?? visibleParagraphText
+        paragraph.accessibilityValue = spokenValue
+        paragraph.accessibilityLanguage = presenter?.documentLanguage
+        paragraph.accessibilityTraits = headingLevel != nil ? [.staticText, .header] : .staticText
+        paragraph.accessibilityFrameInContainerSpace = contentBox()
+        return [paragraph] + children
+        #endif
+    }
+    private var interactiveRuns: [InlineText] {
+        inlineText.filter { !$0.run(dark: drawsDark).hidden && (!($0.props["href"] ?? "").isEmpty || !$0.handlers.isEmpty || $0.props["accessibilityLabel"] != nil || $0.props["accessibilityActions"] != nil && hasReferencedAction(from: $0.id) || ["link", "button"].contains($0.props["accessibilityRole"] ?? "") || ownsMenu($0)) }
+    }
+    /// A run with its own `contextPopover` is an element on macOS, whose
+    /// show menu opens it (X77), as one with its own `contextmenu` is.
+    private func ownsMenu(_ run: InlineText) -> Bool {
+        #if os(macOS)
+        return run.props["contextPopover"]?.isEmpty == false
+        #else
+        return false
+        #endif
+    }
+    private func inlineElements() -> [InlineAccessibility] {
+        let interactive = interactiveRuns
+        guard !interactive.isEmpty else { return [] }
+        let text = paragraphText as NSString
+        return interactive.map { InlineAccessibility(owner: self, run: $0, text: text) }
+    }
+    #if os(macOS)
+    /// What a paragraph's kept elements were made from besides its runs: nil
+    /// unless its role is a group, then its text when it has no runs.
+    private var inlineAccessibilityKey: String? {
+        guard isParagraph, groupSubrole != nil else { return nil }
+        return inlineText.isEmpty ? visibleParagraphText : ""
+    }
+    /// A paragraph whose role is a group (`updateRoleAccessibility`) holds
+    /// its words as WebKit's does: a static text for each stretch between
+    /// its links and the links themselves, in reading order, so no word is
+    /// read twice.
+    private func groupElements() -> [NSAccessibilityElement] {
+        guard !inlineText.isEmpty else { return [ParagraphWords(owner: self, text: visibleParagraphText, runs: [])] + readerAtomElements() }
+        let text = paragraphText as NSString
+        let links = Set(interactiveRuns.map(\.id))
+        var children: [NSAccessibilityElement] = [], words: [InlineText] = []
+        func stretch() {
+            let said = words.map(\.spoken).joined()
+            if !said.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { children.append(ParagraphWords(owner: self, text: said, runs: words)) }
+            words = []
+        }
+        for run in inlineText {
+            if links.contains(run.id) { stretch(); children.append(InlineAccessibility(owner: self, run: run, text: text)) }
+            else if run.paints, run.lightRun.box != nil || !run.run(dark: drawsDark).hidden { words.append(run) }
+        }
+        stretch()
+        return children
+    }
+    #endif
+}
+
+#if os(macOS)
+/// What `updateTextAccessibility` last wrote of a paragraph: its heading
+/// level (a static text without one), its value and its label.
+struct TextAccessibilityWrite: Equatable {
+    var heading: Int?
+    var value: String?
+    var label: String
+}
+
+/// Words a group-role paragraph holds: a static text of its runs `runs`
+/// between two links, or its whole text when it has no runs.
+private final class ParagraphWords: NSAccessibilityElement, InspectionOwned {
+    weak var owner: NodeView?
+    let runs: [UInt32]
+    var inspectionViewId: UInt32? { owner?.id }
+    init(owner: NodeView, text: String, runs: [InlineText]) {
+        self.owner = owner; self.runs = runs.map(\.id)
+        super.init()
+        setAccessibilityParent(owner)
+        setAccessibilityRole(.staticText)
+        setAccessibilityValue(text)
+        setAccessibilityLabel(text)
+    }
+    override func accessibilityFrame() -> NSRect {
+        guard let owner, let window = owner.window else { return .zero }
+        guard !runs.isEmpty else { return window.convertToScreen(owner.convert(owner.contentBox(), to: nil)) }
+        let rect = runs.compactMap { owner.presenter?.inlineText($0) }.flatMap(owner.inlineRects).reduce(CGRect.null) { $0.union($1) }
+        return rect.isNull ? .zero : window.convertToScreen(owner.convert(rect, to: nil))
+    }
+}
+private final class InlineAccessibility: NSAccessibilityElement, InspectionOwned {
+    weak var owner: NodeView?
+    package let id: UInt32
+    var inspectionViewId: UInt32? { id } // the run's own view (LLP 1080.002 D5)
+    init(owner: NodeView, run: InlineText, text: NSString) {
+        self.owner = owner; id = run.id
+        super.init()
+        setAccessibilityParent(owner)
+        setAccessibilityRole(!(run.props["href"] ?? "").isEmpty || run.props["accessibilityRole"] == "link" ? .link : run.props["accessibilityRole"] == "button" ? .button : .staticText)
+        setAccessibilityIdentifier(run.props["testId"])
+        setAccessibilityLabel(owner.inlineName(run, text: text))
+        if let href = run.props["href"] { setAccessibilityURL(URL(string: href)) }
+    }
+    override func accessibilityAttributeNames() -> [NSAccessibility.Attribute] {
+        super.accessibilityAttributeNames() + [NSAccessibility.Attribute(rawValue: "AXLanguage"), .enabled]
+    }
+    override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
+        if attribute.rawValue == "AXLanguage" { return owner?.paragraphLanguage }
+        if attribute == .enabled, owner?.presenter?.inlineAriaUnavailable(id) == true { return false }
+        return super.accessibilityAttributeValue(attribute)
+    }
+    override func accessibilityFrame() -> NSRect {
+        guard let owner, let run = owner.presenter?.inlineText(id), let window = owner.window else { return .zero }
+        let rect = owner.inlineRects(run).reduce(CGRect.null) { $0.union($1) }
+        return rect.isNull ? .zero : window.convertToScreen(owner.convert(rect, to: nil))
+    }
+    /// An assistive app's press (VoiceOver's VO-Space, Switch Control) runs
+    /// the run's `press` or `href` once AppKit's request has returned, as
+    /// AppKit's own menu item runs its AXPress. AppKit answers the request
+    /// with the first accessibility error recorded while it is open, and the
+    /// update a press makes reads values back from views that lack them (a
+    /// paragraph's `accessibilitySubrole()`): run inside it, a press that
+    /// landed answered kAXErrorAttributeUnsupported.
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        owner?.appendingActions(to: nil, from: id, offeredBy: self)
+    }
+    override func accessibilityPerformPress() -> Bool {
+        guard owner?.canActivateInline(id) == true else { return false }
+        DispatchQueue.main.async { [weak owner, id] in _ = owner?.activateInline(id) }
+        return true
+    }
+    // VoiceOver's show menu: the `contextmenu` of the run or the nearest run
+    // or node above it, offered only where one answers (X84).
+    override func accessibilityPerformShowMenu() -> Bool { owner?.inlineContextMenu(id) ?? false }
+    override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
+        selector == #selector(accessibilityPerformShowMenu) ? owner?.inlineOffersContextMenu(id) == true : super.isAccessibilitySelectorAllowed(selector)
+    }
+}
+#else
+private final class InlineAccessibility: UIAccessibilityElement, InspectionOwned {
+    weak var owner: NodeView?
+    package let id: UInt32
+    var inspectionViewId: UInt32? { id } // the run's own view (LLP 1080.002 D5)
+    init(owner: NodeView, run: InlineText, text: NSString) {
+        self.owner = owner; id = run.id
+        super.init(accessibilityContainer: owner)
+        accessibilityIdentifier = run.props["testId"]
+        accessibilityLanguage = owner.presenter?.documentLanguage
+        accessibilityLabel = owner.inlineName(run, text: text)
+        accessibilityTraits = !(run.props["href"] ?? "").isEmpty || run.props["accessibilityRole"] == "link" ? .link : run.props["accessibilityRole"] == "button" ? .button : .staticText
+        if owner.presenter?.inlineAriaUnavailable(id) == true { accessibilityTraits.insert(.notEnabled) }
+    }
+    override var accessibilityFrame: CGRect {
+        get {
+            guard let owner, let run = owner.presenter?.inlineText(id) else { return .zero }
+            let rect = owner.inlineRects(run).reduce(CGRect.null) { $0.union($1) }
+            return rect.isNull ? .zero : UIAccessibility.convertToScreenCoordinates(rect, in: owner)
+        }
+        set { }
+    }
+    override var accessibilityCustomActions: [UIAccessibilityCustomAction]? {
+        get { owner?.appendingActions(to: super.accessibilityCustomActions, from: id, offeredBy: self) }
+        set { super.accessibilityCustomActions = newValue }
+    }
+    override func accessibilityActivate() -> Bool { ExactSession.personAct(at: owner) { owner?.activateInline(id) ?? false } }
+    #if os(iOS)
+    /// A draggable node's drag around its paragraph (D9)
+    override var accessibilityDragSourceDescriptors: [UIAccessibilityLocationDescriptor]? {
+        get { owner.flatMap { $0.presenter?.dragOut?.descriptors(of: $0, isElement: false) } }
+        set { }
+    }
+    // Its node's drop point (DragInLink.swift)
+    override var accessibilityDropPointDescriptors: [UIAccessibilityLocationDescriptor]? {
+        get { owner.flatMap { $0.presenter?.dragIn?.dropPoints(of: $0) } }
+        set { }
+    }
+    #endif
+}
+
+/// A paragraph's words beside its links, which UIKit makes no view for.
+final class ParagraphAccessibility: UIAccessibilityElement, InspectionOwned {
+    var inspectionViewId: UInt32? { owner?.id }
+    override var accessibilityCustomActions: [UIAccessibilityCustomAction]? {
+        get { owner?.appendingActions(to: super.accessibilityCustomActions, offeredBy: self) }
+        set { super.accessibilityCustomActions = newValue }
+    }
+    weak var owner: NodeView?
+    init(owner: NodeView) { self.owner = owner; super.init(accessibilityContainer: owner) }
+    #if os(iOS)
+    /// A draggable node's drag around the paragraph (D9)
+    override var accessibilityDragSourceDescriptors: [UIAccessibilityLocationDescriptor]? {
+        get { owner.flatMap { $0.presenter?.dragOut?.descriptors(of: $0, isElement: false) } }
+        set { }
+    }
+    // Its node's drop point (DragInLink.swift)
+    override var accessibilityDropPointDescriptors: [UIAccessibilityLocationDescriptor]? {
+        get { owner.flatMap { $0.presenter?.dragIn?.dropPoints(of: $0) } }
+        set { }
+    }
+    #endif
+}
+#endif

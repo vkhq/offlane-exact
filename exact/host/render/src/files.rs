@@ -1,0 +1,276 @@
+//! The dist's files as the server names them (LLP 1048.000 D10): which
+//! paths are files, their types, and the build a URL names.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// The build's files named by their content (`routes.json` `files`, LLP
+/// 1153.004 D4): from the name each had (`app.js`; a chunk's own) to the
+/// name it is written as. Empty for a build without the table.
+pub(crate) fn content_files(dist: &Path) -> HashMap<String, String> {
+    std::fs::read(dist.join("routes.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|table| table.get("files")?.as_object().cloned())
+        .map(|files| {
+            files
+                .into_iter()
+                .filter_map(|(from, to)| Some((from, to.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Build-time tables for JavaScript-runtime pages: per-node `data-exact-media`
+/// ids (`.gen/nodes.json`, #2542) and static media asset hashes
+/// (`routes.json` `mediaAssets`, #2541). Empty when the files are absent.
+pub(crate) fn node_tables(dist: &Path) -> exact_web::document::NodeTables {
+    let media = std::fs::read(dist.join(".gen/nodes.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|table| table.get("media")?.as_object().cloned())
+        .map(|entries| {
+            entries
+                .into_iter()
+                .filter_map(|(node, id)| {
+                    Some((
+                        node.parse::<u32>().ok()?,
+                        usize::try_from(id.as_u64()?).ok()?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let media_assets = std::fs::read(dist.join("routes.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|table| table.get("mediaAssets")?.as_object().cloned())
+        .map(|entries| {
+            entries
+                .into_iter()
+                .filter_map(|(from, hash)| Some((from, hash.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    exact_web::document::NodeTables {
+        media,
+        media_assets,
+    }
+}
+
+/// Whether a path names a file (its last segment has an extension the
+/// server knows as a type) rather than a page.
+pub(crate) fn asset_shaped(path: &str) -> bool {
+    let last = path.rsplit('/').next().unwrap_or("");
+    last.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty()
+            && extension != "html"
+            && content_type(&extension.to_ascii_lowercase()) != "application/octet-stream"
+    })
+}
+
+/// The build requested by the web build's `app.wasm?v=<16 hex digits>`.
+/// A malformed or repeated version must never select a different build.
+pub(crate) fn build_version(target: &str) -> Result<Option<String>, ()> {
+    let Some((_, query)) = target.split_once('?') else {
+        return Ok(None);
+    };
+    let mut version = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if key != "v" {
+            continue;
+        }
+        if version.is_some() || !digest_prefix(&value) {
+            return Err(());
+        }
+        version = Some(value.into_owned());
+    }
+    Ok(version)
+}
+
+fn digest_prefix(value: &str) -> bool {
+    value.len() == 16
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A split build's `stages/<name>.<digest>.wasm`, named by its content:
+/// compared with the unencoded bytes' hash, not just the shape of the name.
+pub(crate) fn named_stage(path: &str, tag: &str) -> bool {
+    path.strip_prefix("/stages/")
+        .filter(|name| !name.contains('/'))
+        .and_then(|name| name.strip_suffix(".wasm"))
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(name, digest)| {
+            !name.is_empty() && digest_prefix(digest) && tag.starts_with(digest)
+        })
+}
+
+/// The web's auth callback page (LLP 1069.006 D4), served with no referrer
+/// and never stored, as its script is.
+pub(crate) const AUTH_CALLBACK: &str = "/.exact/auth/callback";
+
+/// A public file inside `dist`. HTML is rendered, except under `/.exact/`,
+/// where pages are served as written.
+pub(crate) fn static_file(dist: &Path, path: &str) -> Option<(PathBuf, &'static str)> {
+    let decoded = percent_decode(path, false)?;
+    if decoded.split('/').any(|part| part == ".." || part == ".") || decoded.contains('\\') {
+        return None;
+    }
+    let relative = decoded.trim_start_matches('/');
+    if !public_path(Path::new(relative)) {
+        return None;
+    }
+    let mut file = dist.join(relative);
+    let exact = decoded.starts_with("/.exact/");
+    if exact && file.is_dir() {
+        file = file.join("index.html");
+    }
+    let root = dist.canonicalize().ok()?;
+    let file = file.canonicalize().ok()?;
+    if !public_path(file.strip_prefix(&root).ok()?) || !file.is_file() {
+        return None;
+    }
+    let extension = file.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if extension == "html" && !exact {
+        return None;
+    }
+    // The auth callback page (LLP 1069.006 D4): one page at exactly this path.
+    if decoded == AUTH_CALLBACK {
+        return Some((file.clone(), content_type("html")));
+    }
+    Some((file.clone(), content_type(extension)))
+}
+
+/// Hidden build files are private; the two root namespaces are public routes.
+pub(crate) fn public_path(path: &Path) -> bool {
+    path.components().enumerate().all(|(i, part)| {
+        let std::path::Component::Normal(part) = part else {
+            return false;
+        };
+        let part = part.to_string_lossy();
+        !part.starts_with('.') || i == 0 && matches!(&*part, ".exact" | ".well-known")
+    })
+}
+
+pub(crate) fn percent_decode(path: &str, allow_slash: bool) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            if (!allow_slash && byte == b'/') || byte == 0 {
+                return None;
+            }
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+pub(crate) fn content_type(extension: &str) -> &'static str {
+    match extension {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "wasm" => "application/wasm",
+        "json" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "txt" | "wgsl" => "text/plain; charset=utf-8",
+        "xml" => "application/xml",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_intermediates_are_neither_served_nor_compressed() {
+        let dist = std::env::temp_dir().join(format!("exact-render-hidden-{}", std::process::id()));
+        struct Remove(PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        std::fs::create_dir_all(&dist).unwrap();
+        let _remove = Remove(dist.clone());
+        for name in [
+            ".gen/plan.map.json",
+            ".git/config",
+            ".env",
+            "assets/.hidden/data.json",
+            ".exact/.env",
+            ".well-known/.env",
+            "assets/.exact/private.json",
+            ".exact/auth/callback/index.html",
+            ".exact/install/index.html",
+            ".well-known/assetlinks.json",
+            "assets/app.js",
+        ] {
+            let path = dist.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "private").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dist.join(".gen"), dist.join("intermediates")).unwrap();
+            std::os::unix::fs::symlink(&dist, dist.join("loop")).unwrap();
+            std::os::unix::fs::symlink(dist.join("assets/app.js"), dist.join("alias.js")).unwrap();
+            assert!(static_file(&dist, "/intermediates/plan.map.json").is_none());
+            assert!(static_file(&dist, "/alias.js").is_some());
+        }
+        for path in [
+            "/.gen/plan.map.json",
+            "/%2egen/plan.map.json",
+            "/.git/config",
+            "/.env",
+            "/assets/.hidden/data.json",
+            "/assets/%2Ehidden/data.json",
+            "/../.env",
+            "/.exact/.env",
+            "/.well-known/.env",
+            "/assets/.exact/private.json",
+            "/.exact/../.gen/plan.map.json",
+            "/.exact/%2e%2e/.gen/plan.map.json",
+        ] {
+            assert!(static_file(&dist, path).is_none(), "{path}");
+        }
+        for path in [
+            "/.exact/auth/callback",
+            "/.exact/install/",
+            "/.well-known/assetlinks.json",
+            "/assets/app.js",
+        ] {
+            assert!(static_file(&dist, path).is_some(), "{path}");
+        }
+        let compressed = crate::encode::files(&dist);
+        assert_eq!(compressed.len(), 2, "{compressed:?}");
+        assert!(compressed.contains(
+            &dist
+                .join(".well-known/assetlinks.json")
+                .canonicalize()
+                .unwrap()
+        ));
+        assert!(compressed.contains(&dist.join("assets/app.js").canonicalize().unwrap()));
+    }
+}

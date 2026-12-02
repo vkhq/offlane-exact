@@ -1,0 +1,30 @@
+{
+  "kind": "implementation",
+  "implements": "@exact/recording@^1.0",
+  "platform": "android",
+  "targets": [
+    "android"
+  ],
+  "shapes": {},
+  "options": {
+    "startMediaRecorder": {
+      "outputFormat": "enum<mpeg4|ogg|webm>",
+      "audioEncoder": "enum<aac|heAac|opus>"
+    }
+  },
+  "names": [],
+  "views": [
+    "audio-waveform"
+  ],
+  "hatches": [],
+  "sources": {
+    "kotlin": [
+      "."
+    ]
+  },
+  "artifacts": [],
+  "class": "exact.recording.RecordingModule",
+  "maven": [
+    "androidx.camera:camera-video:1.6.2"
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "ticks": {
+    "0": "0x91f4a0b6b05493ae",
+    "1080": "0x7f3d4d796c3be783"
+  },
+  "saves": {
+    "continuation": "ce1249dbb1f210d1580f9784c4443805771deab664309d556a32905ffc9ce410"
+  },
+  "hosts": [
+    "linux",
+    "web"
+  ],
+  "modes": [
+    "0",
+    "1",
+    "fresh-game"
+  ],
+  "profiles": [
+    "gpu-dev"
+  ],
+  "inputs": "b3556891e25ed667ef17f7e897fa1d690f19a34aa0c28873c5b803e29c434aec",
+  "sourceInputs": "7700f9a056622e208d94794a17b9f29ebdde6fb746f8ed3a6fecefb15883524a",
+  "game": "rivals",
+  "generated": "bun game/prove.mjs rivals --repin --hosts 'linux,web'",
+  "at": "fb6d7b4121165c7cc0c8ee1fd40fb7c23e43956a",
+  "reason": "Collider saves write every field; hashes and continuation bytes change."
+}

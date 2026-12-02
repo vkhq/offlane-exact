@@ -1,0 +1,35 @@
+{
+  "kind": "implementation",
+  "implements": "@exact/translation@^1.0",
+  "platform": "android",
+  "targets": [
+    "android"
+  ],
+  "shapes": {
+    "AndroidTranslatorAvailability": {
+      "downloadedModels": "string[]"
+    }
+  },
+  "options": {
+    "createTranslator": {
+      "requireWifi": "bool",
+      "requireCharging": "bool"
+    }
+  },
+  "names": [],
+  "views": [],
+  "hatches": [
+    "optionsHatch"
+  ],
+  "artifacts": [],
+  "sources": {
+    "kotlin": [
+      "."
+    ]
+  },
+  "maven": [
+    "com.google.mlkit:translate:17.0.3",
+    "com.google.mlkit:language-id:17.0.6"
+  ],
+  "class": "exact.translation.TranslationModule"
+}

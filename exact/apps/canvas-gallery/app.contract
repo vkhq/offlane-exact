@@ -1,0 +1,208 @@
+// Canvas gallery — the LLP 1056 fixture: every Canvas 2D member of stages 1 and 2,
+// drawn by fixtures.js through the recorder on each host. Chrome (the web
+// host) is the reference; `bun scripts/smoke.mjs canvas` crops each `fx-*`
+// canvas on every host and compares it, and holds the web's recorded path to
+// direct.html, which runs the same fixtures on Chrome's context directly.
+//
+// Page 3's fixtures are sequences: `step` redraws them on the same context.
+// Page 6 captures canvases as PNG and JPEG files (`captureCanvas`, LLP 1056
+// D9) and shows each file beside its canvas, so one screenshot compares the
+// two; a `.jpg` path asks for `image/jpeg`.
+// `backdrop` puts every canvas on black instead of white, without a redraw:
+// what shows through is the bitmap's alpha (LLP 1056 §4).
+
+routes nav
+  tab home "/"
+
+// Text is drawn in a declared face: the tight case for parity (LLP 1056 D8).
+font "Exposure Sans"
+  400 = "assets/ExposureSansOriginal03-Regular.ttf"
+  400 italic = "assets/ExposureSansOriginal03-Italic.ttf"
+  700 = "assets/ExposureSansOriginal03-Bold.ttf"
+
+// A capture's answer, or its refusal, as text; `path` is empty for a refusal.
+shape Captured
+  record: string
+  path: string
+
+style Tile
+  width=150
+  height=100
+  flex-shrink=0
+
+component Gallery
+  state page = 1
+  state step = 0
+  state dark = false
+  state captureWidth = 150
+  action one
+    page = 1
+  action two
+    page = 2
+  action three
+    page = 3
+  action four
+    page = 4
+  action five
+    page = 5
+  action six
+    page = 6
+  mutation captured as shape Captured
+  action take(surface: string, path: string)
+    send captured = capture(surface, path)
+  action drawAndCapture(resize: bool, rust: bool)
+    step = step + 1
+    if resize
+      captureWidth = captureWidth + 10
+    if rust
+      send captured = captureRust("annotate", `app:/tmp/rust-${step}.png`)
+    else
+      send captured = capture("annotate", `app:/tmp/turn-${step}.png`)
+  action rustRefused
+    send captured = captureRust("annotate", "app:/data/rust.png")
+  action rustJpeg
+    step = step + 1
+    send captured = captureRust("annotate", `app:/tmp/rust-${step}.jpg`)
+  action advance
+    step = step + 1
+  action flip
+    dark = not dark
+  view
+    main testId="gallery" width="100%" height="100%" display="flex" flex-direction="column" background-color="#ffffff" color="#0f172a" font-family="system-ui"
+      row flex-shrink=0 align-items="center" gap=8 padding-left=12 padding-right=12 padding-top=8 padding-bottom=8
+        text "Canvas" flex=1 font-size=17 font-weight=600
+        button press=one testId="page-1" padding-left=10 padding-right=10 padding-top=4 padding-bottom=4 border-radius=6 background-color=(page == 1 ? "#e2e8f0" : "#f8fafc")
+          text "1" font-size=13
+        button press=two testId="page-2" padding-left=10 padding-right=10 padding-top=4 padding-bottom=4 border-radius=6 background-color=(page == 2 ? "#e2e8f0" : "#f8fafc")
+          text "2" font-size=13
+        button press=three testId="page-3" padding-left=10 padding-right=10 padding-top=4 padding-bottom=4 border-radius=6 background-color=(page == 3 ? "#e2e8f0" : "#f8fafc")
+          text "3" font-size=13
+        button press=four testId="page-4" padding-left=10 padding-right=10 padding-top=4 padding-bottom=4 border-radius=6 background-color=(page == 4 ? "#e2e8f0" : "#f8fafc")
+          text "4" font-size=13
+        button press=five testId="page-5" padding-left=10 padding-right=10 padding-top=4 padding-bottom=4 border-radius=6 background-color=(page == 5 ? "#e2e8f0" : "#f8fafc")
+          text "5" font-size=13
+        button press=six testId="page-6" padding-left=10 padding-right=10 padding-top=4 padding-bottom=4 border-radius=6 background-color=(page == 6 ? "#e2e8f0" : "#f8fafc")
+          text "6" font-size=13
+        button press=advance testId="step" padding-left=10 padding-right=10 padding-top=4 padding-bottom=4 border-radius=6 background-color="#f8fafc"
+          text `step ${step}` font-size=13
+        button press=flip testId="backdrop" padding-left=10 padding-right=10 padding-top=4 padding-bottom=4 border-radius=6 background-color="#f8fafc"
+          text (dark ? "dark" : "light") font-size=13
+      row flex-wrap="wrap" gap=8 padding-left=12 padding-right=12
+        if page == 1
+          Shapes(bg=(dark ? "#000000" : "#ffffff"))
+        if page == 2
+          Paint(bg=(dark ? "#000000" : "#ffffff"))
+        if page == 3
+          Sequences(step=step, bg=(dark ? "#000000" : "#ffffff"))
+        if page == 4
+          Text(bg=(dark ? "#000000" : "#ffffff"))
+        if page == 5
+          Pictures(bg=(dark ? "#000000" : "#ffffff"))
+        // Captures (LLP 1056 D9): an annotation over an image with text,
+        // which accumulates a stroke a step, and a canvas that draws nothing.
+        // Each button writes one as a PNG, shown beside its canvas; the
+        // grants write only `app:/tmp`, so the `app:/data` one is refused,
+        // as is a surface that is not mounted.
+        if page == 6
+          column gap=8
+            row gap=8
+              canvas surface=annotate(step) class=Tile width=captureWidth background-color="#ffffff" testId="cap-annotate"
+              match captured
+                case some(c)
+                  if c.path != ""
+                    image c.path class=Tile width=(c.path == "app:/tmp/blank.png" ? 150 : captureWidth) testId="cap-file"
+                case none
+                  box width=150 height=100
+            canvas surface=blank() class=Tile testId="cap-blank"
+            row gap=8 flex-wrap="wrap"
+              button appearance="none" press=take("annotate", `app:/tmp/annotate-${step}.png`) testId="capture-annotate"
+                text "Annotation" font-size=13
+              button appearance="none" press=take("blank", "app:/tmp/blank.png") testId="capture-blank"
+                text "Blank" font-size=13
+              button appearance="none" press=take("annotate", `app:/tmp/annotate-${step}.jpg`) testId="capture-jpeg"
+                text "JPEG" font-size=13
+              button appearance="none" press=take("annotate", "app:/data/annotate.png") testId="capture-refused"
+                text "Outside the grant" font-size=13
+              button appearance="none" press=take("nowhere", "app:/tmp/nowhere.png") testId="capture-missing"
+                text "Not mounted" font-size=13
+            row gap=8 flex-wrap="wrap"
+              button appearance="none" press=drawAndCapture(false, false) testId="capture-turn"
+                text "Draw and capture" font-size=13
+              button appearance="none" press=drawAndCapture(true, false) testId="capture-resize"
+                text "Resize and capture" font-size=13
+              button appearance="none" press=drawAndCapture(true, true) testId="capture-rust"
+                text "Rust resize and capture" font-size=13
+              button appearance="none" press=rustRefused testId="capture-rust-refused"
+                text "Rust outside grant" font-size=13
+              button appearance="none" press=rustJpeg testId="capture-rust-jpeg"
+                text "Rust JPEG" font-size=13
+            match captured
+              case some(c)
+                text c.record testId="captured"
+              case none
+                text "" testId="captured"
+
+// Shapes and paths: arcs first (the direction under Core Graphics' flip).
+component Shapes
+  props
+    bg: string
+  view
+    canvas surface=arc() class=Tile background-color=bg testId="fx-arc"
+    canvas surface=caps() class=Tile background-color=bg testId="fx-caps"
+    canvas surface=dash() class=Tile background-color=bg testId="fx-dash"
+    canvas surface=arcto() class=Tile background-color=bg testId="fx-arcto"
+    canvas surface=roundrect() class=Tile background-color=bg testId="fx-roundrect"
+    canvas surface=ellipse() class=Tile background-color=bg testId="fx-ellipse"
+    canvas surface=transform() class=Tile background-color=bg testId="fx-transform"
+    canvas surface=kept() class=Tile background-color=bg testId="fx-kept"
+
+// Paint: gradients, alpha, every stage-1 operator, clips, an explicit bitmap.
+component Paint
+  props
+    bg: string
+  view
+    canvas surface=linear() class=Tile background-color=bg testId="fx-linear"
+    canvas surface=radial() class=Tile background-color=bg testId="fx-radial"
+    canvas surface=alpha() class=Tile background-color=bg testId="fx-alpha"
+    canvas surface=composite() class=Tile background-color=bg testId="fx-composite"
+    canvas surface=clip() class=Tile background-color=bg testId="fx-clip"
+    canvas surface=clear() class=Tile background-color=bg testId="fx-clear"
+    canvas surface=bitmap() class=Tile background-color=bg bitmap-width=40 bitmap-height=25 testId="fx-bitmap"
+
+// Sequences: each step draws again on the same context (D3, D4).
+component Sequences
+  props
+    step: number
+    bg: string
+  view
+    canvas surface=accumulate(step) class=Tile background-color=bg testId="fx-accumulate"
+    canvas surface=stack(step) class=Tile background-color=bg testId="fx-stack"
+    canvas surface=reset(step) class=Tile background-color=bg testId="fx-reset"
+    canvas surface=throws(step) class=Tile background-color=bg testId="fx-throws"
+    canvas surface=resize(step) class=Tile background-color=bg width=(90 + step * 20) testId="fx-resize"
+
+// Text (stage 2): alignment, baselines, styles, measurement, direction and
+// currentColor (the canvas node's `color`).
+component Text
+  props
+    bg: string
+  view
+    canvas surface=textalign() class=Tile background-color=bg testId="fx-textalign"
+    canvas surface=baseline() class=Tile background-color=bg testId="fx-baseline"
+    canvas surface=textstyle() class=Tile background-color=bg testId="fx-textstyle"
+    canvas surface=textmeasure() class=Tile background-color=bg testId="fx-textmeasure"
+    canvas surface=textrtl() class=Tile background-color=bg color="#be185d" testId="fx-textrtl"
+
+// Pictures (stage 2): images by handle, patterns, conic gradients, Path2D,
+// shadows, the clip-extent operators, raw pixels and wide colours.
+component Pictures
+  props
+    bg: string
+  view
+    canvas surface=image() class=Tile background-color=bg testId="fx-image"
+    canvas surface=pattern() class=Tile background-color=bg testId="fx-pattern"
+    canvas surface=conic() class=Tile background-color=bg testId="fx-conic"
+    canvas surface=path2d() class=Tile background-color=bg testId="fx-path2d"
+    canvas surface=shadow() class=Tile background-color=bg testId="fx-shadow"
+    canvas surface=extent() class=Tile background-color=bg testId="fx-extent"
+    canvas surface=pixels() class=Tile background-color=bg testId="fx-pixels"

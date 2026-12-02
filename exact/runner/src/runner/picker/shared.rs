@@ -1,0 +1,1301 @@
+//! A received share (LLP 1133.024 D2, D3): one location, `action` with the
+//! shared text as query parameters, and the files under an opaque token
+//! each `params.files` member gets. The host copies the files into
+//! `app:/tmp/shared/` under names of its own, then sets each token in the
+//! runner ([`Runner::set_shared`]), again as more files land; the app reads
+//! them with `sharedFiles(entry, name)`. A token not set this launch
+//! answers no files, so a written link or a restored screen never shows a
+//! second delivery.
+
+use super::{extension, Picked};
+use crate::{DataSource, Runner, RunnerError};
+use exact_kernel::CommitReceipt;
+use exact_plan::Value;
+
+/// A member's name, its files (each with the path it is copied from) and its dropped count.
+type MemberFiles = (String, Vec<(std::path::PathBuf, Picked)>, u32);
+
+/// Where every shared file lands.
+pub const SHARED: &str = "app:/tmp/shared/";
+/// Reserved query parameter carrying the launch-bound share identifier token
+/// when `share_target.claim` is `"acknowledged"` (LLP 1133.024 D1, D3).
+pub const SHARE_ID_PARAM: &str = "_exact_share";
+/// How long a host waits for a share's files before it counts the rest
+/// as dropped (D3).
+pub const COPY_BOUND_MS: f64 = 5000.0;
+/// The largest file a share carries, as an outgoing share refuses one (LLP
+/// 1125 D12).
+pub const FILE_CAP: u64 = 64 << 20;
+
+/// What `sharedFiles` answers for one token.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SharedFiles {
+    /// The files copied so far, in the sender's order.
+    pub files: Vec<Picked>,
+    /// Files the host left out: a type outside `accept`, a stream it could
+    /// not read, one over [`FILE_CAP`], or one still copying at
+    /// [`COPY_BOUND_MS`].
+    pub dropped: u32,
+    /// Files still being copied.
+    pub pending: u32,
+}
+
+impl SharedFiles {
+    /// The `SharedFiles` record, in its declared field order.
+    pub fn value(&self) -> Value {
+        Value::record(vec![
+            Value::list(self.files.iter().map(Picked::value).collect()),
+            Value::Number(f64::from(self.dropped)),
+            Value::Number(f64::from(self.pending)),
+        ])
+    }
+}
+
+/// The token for a launch's `n`th files member: drawn from the launch seed's
+/// stream, so a driven launch draws the same ones, and never a path.
+pub fn token(seed: f64, n: u32) -> String {
+    // SplitMix64 over the seed's bits and the counter.
+    let mut z = seed.to_bits() ^ (u64::from(n) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    const DIGITS: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    (0..12)
+        .map(|i| DIGITS[((z >> (i * 5)) & 31) as usize] as char)
+        .collect()
+}
+
+/// Whether `token` is one [`token`] could draw.
+pub fn is_token(token: &str) -> bool {
+    token.len() == 12
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+}
+
+/// A fresh `app:/tmp/shared/<seed>-<n>.<ext>`: named from the launch seed
+/// and a counter the host keeps, never from the sender (D3).
+pub fn shared_path(seed: f64, n: u32, name: &str) -> String {
+    format!("{SHARED}{}-{n}.{}", seed as u64, extension(name))
+}
+
+/// The app's `share_target`, as the bake hands it to a host: the action and
+/// the parameter name of each member it maps.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ShareTarget {
+    /// The path a share arrives at.
+    pub action: String,
+    /// The parameter `title` arrives under, when mapped.
+    pub title: Option<String>,
+    /// The parameter `text` arrives under, when mapped.
+    pub text: Option<String>,
+    /// The parameter `url` arrives under, when mapped.
+    pub url: Option<String>,
+    /// Each `params.files` member's name, with what it accepts.
+    pub files: Vec<(String, Vec<String>)>,
+    /// Whether `share_target.claim` is `"acknowledged"` (LLP 1133.024 D1, D3).
+    pub claim_acknowledged: bool,
+}
+
+impl ShareTarget {
+    /// The manifest's `share_target` member (D1), as `app.json` writes it;
+    /// `None` when it has no `action`.
+    pub fn from_json(member: &serde_json::Value) -> Option<ShareTarget> {
+        let params = member.get("params");
+        let name = |key: &str| {
+            params
+                .and_then(|p| p.get(key))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        };
+        let files = params
+            .and_then(|p| p.get("files"))
+            .and_then(|f| f.as_array())
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(|f| {
+                        let accept = match f.get("accept")? {
+                            serde_json::Value::String(one) => vec![one.clone()],
+                            serde_json::Value::Array(many) => many
+                                .iter()
+                                .filter_map(|a| a.as_str().map(str::to_owned))
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        Some((f.get("name")?.as_str()?.to_owned(), accept))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let claim_acknowledged =
+            member.get("claim").and_then(|v| v.as_str()) == Some("acknowledged");
+        Some(ShareTarget {
+            action: member.get("action")?.as_str()?.to_owned(),
+            title: name("title"),
+            text: name("text"),
+            url: name("url"),
+            files,
+            claim_acknowledged,
+        })
+    }
+}
+
+impl Pending {
+    /// A share in its JSON form: the inbox's `share.json` (LLP 1133.024 D4:
+    /// `{"v":1, "title", "text", "url", "files": [{"file", "name", "type",
+    /// "member"}], "dropped": {member: count}}`, each `file` one name in
+    /// `dir`), or the driver's (`files` as `{"path", "name"}`). `None` for a
+    /// record of another version, or a `file` that is not one plain name.
+    pub fn from_json(record: &serde_json::Value, dir: Option<&std::path::Path>) -> Option<Pending> {
+        if dir.is_some() && record.get("v").and_then(|v| v.as_u64()) != Some(1) {
+            return None;
+        }
+        let text = |key: &str| {
+            record
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let mut files = Vec::new();
+        for f in record
+            .get("files")
+            .and_then(|f| f.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let source = match (
+                dir,
+                f.get("file").and_then(|v| v.as_str()),
+                f.get("path").and_then(|v| v.as_str()),
+            ) {
+                (Some(dir), Some(file), _) => {
+                    let plain = !file.is_empty()
+                        && !file.contains(['/', '\\'])
+                        && file != "."
+                        && file != ".."
+                        && file != "share.json";
+                    if !plain {
+                        return None;
+                    }
+                    dir.join(file)
+                }
+                (None, _, Some(path)) => std::path::PathBuf::from(path),
+                _ => return None,
+            };
+            let name = f
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    source
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                });
+            files.push(PendingFile {
+                source,
+                name,
+                mime: f.get("type").and_then(|v| v.as_str()).map(str::to_owned),
+                member: f.get("member").and_then(|v| v.as_str()).map(str::to_owned),
+                size: f.get("size").and_then(|v| v.as_u64()),
+            });
+        }
+        let dropped = record
+            .get("dropped")
+            .and_then(|d| d.as_object())
+            .map(|d| {
+                d.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_u64()?.min(10_000) as u32)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Pending {
+            title: text("title"),
+            text: text("text"),
+            url: text("url"),
+            files,
+            dropped,
+            share_uuid: None,
+        })
+    }
+}
+
+/// What a share brought, as the host read it before copying anything.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Incoming {
+    /// The shared title.
+    pub title: Option<String>,
+    /// The shared text.
+    pub text: Option<String>,
+    /// The shared link.
+    pub url: Option<String>,
+    /// The members that carry files or dropped some, in the target's order.
+    pub members: Vec<String>,
+}
+
+/// The location a share is delivered as (D2), as a browser composes a `GET`
+/// share's (Web Share Target, "Handling incoming shares"): `action` with its
+/// query set to each member shared under its parameter name, form-encoded, a
+/// member not shared left out, and its fragment kept. A link with no `url`
+/// member mapped goes to `text`, as Android carries one. Each files member
+/// that carried anything gets `tokens(member)`.
+pub fn location(
+    target: &ShareTarget,
+    share: &Incoming,
+    mut tokens: impl FnMut(&str) -> String,
+) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let text = match (&target.url, &share.url, &share.text) {
+        (None, Some(link), Some(text)) if !text.contains(link.as_str()) => {
+            Some(format!("{text}\n{link}"))
+        }
+        (None, Some(link), None) => Some(link.clone()),
+        _ => share.text.clone(),
+    };
+    for (name, value) in [
+        (&target.title, &share.title),
+        (&target.text, &text),
+        (&target.url, &share.url),
+    ] {
+        if let (Some(name), Some(value)) = (name, value) {
+            pairs.push((name.clone(), value.clone()));
+        }
+    }
+    for (member, _) in &target.files {
+        if share.members.contains(member) {
+            pairs.push((member.clone(), tokens(member)));
+        }
+    }
+    let query: Vec<String> = pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v)))
+        .collect();
+    let (base, fragment) = match target.action.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (target.action.as_str(), None),
+    };
+    let mut at = base.split('?').next().unwrap_or(base).to_owned();
+    if !query.is_empty() {
+        at.push('?');
+        at.push_str(&query.join("&"));
+    }
+    if let Some(fragment) = fragment {
+        at.push('#');
+        at.push_str(fragment);
+    }
+    at
+}
+
+/// The URL Standard's `application/x-www-form-urlencoded` byte serializer,
+/// as `URLSearchParams` writes a value: a space is `+`, and every byte but an
+/// ASCII alphanumeric and `*-._` is `%XX`.
+fn form_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b' ' => out.push('+'),
+            b if b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_') => {
+                out.push(b as char)
+            }
+            b => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Appends a single form-encoded `key=value` pair to `location`, preserving any `#fragment`.
+fn append_query_param(location: &str, key: &str, value: &str) -> String {
+    let (before_frag, frag) = match location.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (location, None),
+    };
+    let sep = if before_frag.contains('?') { '&' } else { '?' };
+    let mut out = format!(
+        "{before_frag}{sep}{}={}",
+        form_encode(key),
+        form_encode(value)
+    );
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Strips any `_exact_share` query parameter whose decoded value is not admitted
+/// by `allow`, preserving every other query pair and any `#fragment` (LLP 1133.024 D3).
+/// Mirrors `route/src/location.rs::clean` (trimming `<= ' '` and removing `\t`, `\n`, `\r`)
+/// BEFORE inspecting query keys so URL normalization can never reassemble `_exact_share`.
+pub(crate) fn sanitize_share_id_param(location: &str, allow: impl Fn(&str) -> bool) -> String {
+    let cleaned: String = location
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let (before_frag, frag) = match cleaned.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (cleaned.as_str(), None),
+    };
+    let Some((before_q, query)) = before_frag.split_once('?') else {
+        return location.to_owned();
+    };
+    let mut changed = false;
+    let mut kept = Vec::new();
+    let mut kept_valid = false;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if form_decode(k) == SHARE_ID_PARAM {
+            let decoded = form_decode(v);
+            if !kept_valid && allow(&decoded) {
+                kept_valid = true;
+                kept.push(pair);
+            } else {
+                changed = true;
+            }
+        } else {
+            kept.push(pair);
+        }
+    }
+    if !changed {
+        return location.to_owned();
+    }
+    let mut out = before_q.to_owned();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+fn form_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| Some(hex(*bytes.get(i + 1)?)? << 4 | hex(*bytes.get(i + 2)?)?))
+            .flatten();
+        match (bytes[i], escaped) {
+            (_, Some(b)) => {
+                out.push(b);
+                i += 2;
+            }
+            (b'+', _) => out.push(b' '),
+            (b, _) => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The journal's line for a share as it arrives (D9): the members present
+/// and each file's type and size, never the text.
+pub fn received_line(share: &Incoming, files: &[(String, u64)]) -> String {
+    let mut members: Vec<&str> = Vec::new();
+    for (name, value) in [
+        ("title", &share.title),
+        ("text", &share.text),
+        ("url", &share.url),
+    ] {
+        if value.is_some() {
+            members.push(name);
+        }
+    }
+    let files: Vec<String> = files
+        .iter()
+        .map(|(mime, size)| format!("{mime} {size} B"))
+        .collect();
+    let mut line = format!(
+        "share: received {}",
+        if members.is_empty() {
+            "no text".into()
+        } else {
+            members.join(", ")
+        }
+    );
+    if !files.is_empty() {
+        line.push_str(&format!("; files: {}", files.join(", ")));
+    }
+    line
+}
+
+/// One file a share brought, before the claim copies it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingFile {
+    /// Where the file is now: the inbox, the provider's copy, a driver's fixture.
+    pub source: std::path::PathBuf,
+    /// The sender's name for it, kept only as `Picked.name`.
+    pub name: String,
+    /// Its type, when the sender said; else the name's.
+    pub mime: Option<String>,
+    /// The member it arrived under, when the sender said (Apple's inbox).
+    pub member: Option<String>,
+    /// Its size, when the host read it from what it opened (Android's
+    /// descriptors, whose path the app cannot stat); else the source's.
+    pub size: Option<u64>,
+}
+
+/// A share as a host found it: text members and files, and what the
+/// sender's side already left out, by member.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Pending {
+    /// The shared title.
+    pub title: Option<String>,
+    /// The shared text.
+    pub text: Option<String>,
+    /// The shared link.
+    pub url: Option<String>,
+    /// The files, in the sender's order.
+    pub files: Vec<PendingFile>,
+    /// What the sender's side left out, by member.
+    pub dropped: std::collections::BTreeMap<String, u32>,
+    /// Canonical lowercase UUID of a durable inbox share when claimed under
+    /// `claim: "acknowledged"` (LLP 1133.024 D3).
+    pub share_uuid: Option<String>,
+}
+
+/// One share claimed: its location, each token with its files still
+/// pending, and the copies left to make.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Claimed {
+    /// The location to deliver (D2): the launch location, or a `navigate`.
+    pub location: String,
+    /// Each files member's token and what it answers now: every file pending.
+    pub tokens: Vec<(String, SharedFiles)>,
+    /// Launch-bound `_exact_share` token minted for an acknowledged inbox share (D3).
+    pub share_id_token: Option<String>,
+    /// Canonical lowercase UUID of an acknowledged inbox share (D3).
+    pub share_uuid: Option<String>,
+    /// The copies, by token: `(source, picked)`, the copy's name in
+    /// `app:/tmp/shared/` being the end of `picked.path`.
+    copies: Vec<(String, Vec<(std::path::PathBuf, Picked)>)>,
+    /// Already copied and synced member payloads retained across retries when a
+    /// post-copy step (layout, Arrange, resize, or store persist) fails.
+    pub landed: Option<Vec<(String, SharedFiles)>>,
+    /// Source inbox directory from the Apple host.
+    pub inbox: Option<std::path::PathBuf>,
+    /// Locked `(dev, ino)` of `inbox`, verified when opening attachments.
+    pub inbox_inode: Option<(u64, u64)>,
+    /// The journal's line (D9).
+    pub line: String,
+}
+
+/// A launch's claims: its seed and the counters its tokens and stored names
+/// are drawn from, kept by the router for the launch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Claims {
+    seed: f64,
+    tokens: u32,
+    files: u32,
+}
+
+impl Claims {
+    /// A launch's first claim, drawing from `seed` (the launch seed).
+    pub fn new(seed: f64) -> Claims {
+        Claims {
+            seed,
+            tokens: 0,
+            files: 0,
+        }
+    }
+
+    /// Composes `share`'s location for `target` and assigns each file to the
+    /// first member whose `accept` takes it, naming it under
+    /// `app:/tmp/shared/`. A file no member accepts, or over [`FILE_CAP`],
+    /// is dropped. Nothing is copied yet ([`Claimed::copy`]).
+    pub fn claim(&mut self, target: &ShareTarget, share: Pending) -> Claimed {
+        self.claim_inner(target, share, false)
+            .expect("unchecked claim does not return errors")
+    }
+
+    /// Like [`Claims::claim`], but returns an error instead of dropping an
+    /// attachment when reading its filesystem metadata fails and no fallback
+    /// size was supplied (used for durable App Group inbox claims so transient
+    /// I/O or protection errors keep the inbox intact).
+    pub fn claim_checked(
+        &mut self,
+        target: &ShareTarget,
+        share: Pending,
+    ) -> Result<Claimed, String> {
+        self.claim_inner(target, share, true)
+    }
+
+    fn claim_inner(
+        &mut self,
+        target: &ShareTarget,
+        share: Pending,
+        fail_on_stat: bool,
+    ) -> Result<Claimed, String> {
+        // Validate every file and member count before mutating `self.files` or
+        // `self.tokens`, so a rejected claim never advances launch counters.
+        let mut by_member: Vec<(String, Vec<(std::path::PathBuf, String, String, u64)>, u32)> =
+            target
+                .files
+                .iter()
+                .map(|(name, _)| {
+                    (
+                        name.clone(),
+                        Vec::new(),
+                        share.dropped.get(name).copied().unwrap_or(0),
+                    )
+                })
+                .collect();
+        let mut sizes = Vec::new();
+        for file in share.files {
+            let mime = file
+                .mime
+                .clone()
+                .unwrap_or_else(|| super::mime_for(&file.name).into());
+            let size = if fail_on_stat {
+                let meta = std::fs::symlink_metadata(&file.source).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        format!(
+                            "share: invalid: attachment missing: {}",
+                            file.source.display()
+                        )
+                    } else {
+                        format!("share: could not stat {}: {e}", file.source.display())
+                    }
+                })?;
+                if !meta.is_file() {
+                    return Err(format!(
+                        "share: invalid: attachment is not a regular file: {}",
+                        file.source.display()
+                    ));
+                }
+                Some(meta.len())
+            } else {
+                match std::fs::metadata(&file.source) {
+                    Ok(m) => Some(m.len()),
+                    Err(_) if file.size.is_some() => file.size,
+                    Err(_) => None,
+                }
+            };
+            let member = by_member
+                .iter()
+                .position(|(name, _, _)| match &file.member {
+                    Some(m) => m == name,
+                    None => target
+                        .files
+                        .iter()
+                        .any(|(n, accept)| n == name && super::accepts(accept, &file.name, &mime)),
+                });
+            let Some(i) = member else {
+                if let Some(first) = by_member.first_mut() {
+                    first.2 += 1;
+                }
+                continue;
+            };
+            let Some(size) = size.filter(|s| *s <= FILE_CAP) else {
+                by_member[i].2 += 1;
+                continue;
+            };
+            sizes.push((mime.clone(), size));
+            by_member[i].1.push((file.source, file.name, mime, size));
+        }
+        if fail_on_stat {
+            for (_, files, dropped) in &by_member {
+                SharedFiles {
+                    files: Vec::new(),
+                    dropped: *dropped,
+                    pending: files.len() as u32,
+                }
+                .validate()
+                .map_err(|why| format!("share: invalid: {why}"))?;
+            }
+        }
+        // Validation passed: mint paths and tokens directly on `self.files` and `self.tokens`.
+        let mut built: Vec<MemberFiles> = Vec::with_capacity(by_member.len());
+        for (name, raw_files, dropped) in by_member {
+            let mut files = Vec::with_capacity(raw_files.len());
+            for (source, fname, mime, size) in raw_files {
+                self.files += 1;
+                let path = shared_path(self.seed, self.files, &fname);
+                files.push((
+                    source,
+                    Picked {
+                        path,
+                        name: fname,
+                        mime,
+                        size: size as f64,
+                        width: None,
+                        height: None,
+                        duration: None,
+                    },
+                ));
+            }
+            built.push((name, files, dropped));
+        }
+        let members: Vec<String> = built
+            .iter()
+            .filter(|(_, f, d)| !f.is_empty() || *d > 0)
+            .map(|(n, _, _)| n.clone())
+            .collect();
+        let incoming = Incoming {
+            title: share.title,
+            text: share.text,
+            url: share.url,
+            members,
+        };
+        let mut drawn = Vec::new();
+        let mut location = location(target, &incoming, |member| {
+            let t = token(self.seed, self.tokens);
+            self.tokens += 1;
+            drawn.push((member.to_string(), t.clone()));
+            t
+        });
+        let (share_id_token, share_uuid) = match (target.claim_acknowledged, share.share_uuid) {
+            (true, Some(uuid)) => {
+                let t = token(self.seed, self.tokens);
+                self.tokens += 1;
+                location = append_query_param(&location, SHARE_ID_PARAM, &t);
+                (Some(t), Some(uuid))
+            }
+            _ => (None, None),
+        };
+        let mut tokens = Vec::new();
+        let mut copies = Vec::new();
+        for (member, t) in drawn {
+            let (_, files, dropped) = built
+                .iter_mut()
+                .find(|(n, _, _)| *n == member)
+                .expect("drawn for a member");
+            let shared = SharedFiles {
+                files: Vec::new(),
+                dropped: *dropped,
+                pending: files.len() as u32,
+            };
+            tokens.push((t.clone(), shared));
+            copies.push((t, std::mem::take(files)));
+        }
+        Ok(Claimed {
+            location,
+            tokens,
+            share_id_token,
+            share_uuid,
+            copies,
+            landed: None,
+            inbox: None,
+            inbox_inode: None,
+            line: received_line(&incoming, &sizes),
+        })
+    }
+}
+
+impl Claimed {
+    /// Whether this claim has any attachment files waiting to copy.
+    pub fn has_files(&self) -> bool {
+        self.copies.iter().any(|(_, files)| !files.is_empty())
+    }
+
+    /// Makes each bounded copy without unlinking sources or mutating `self.copies`,
+    /// binding attachment opens to `inbox_inode` when supplied, and syncing every
+    /// copied file, `shared_dir`, its parent, and any newly created ancestors.
+    /// Returns `(landed, created_paths)` so a caller that fails a later step can
+    /// remove newly created files and retry without losing attachment state.
+    pub fn copy_checked(
+        &self,
+        shared_dir: &std::path::Path,
+    ) -> Result<(Vec<(String, SharedFiles)>, Vec<std::path::PathBuf>), String> {
+        let has_files = self.has_files();
+        // Record ancestors that do not yet exist so every newly created directory
+        // (and its pre-existing parent) is synced once files are written.
+        let mut dirs_to_sync: Vec<std::path::PathBuf> = Vec::new();
+        if has_files {
+            let mut cur = Some(shared_dir);
+            while let Some(p) = cur {
+                if p.as_os_str().is_empty() {
+                    break;
+                }
+                dirs_to_sync.push(p.to_path_buf());
+                if p.exists() {
+                    break;
+                }
+                cur = p.parent();
+            }
+            if let Some(parent) = shared_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if !dirs_to_sync.iter().any(|d| d == parent) {
+                    dirs_to_sync.push(parent.to_path_buf());
+                }
+            }
+            std::fs::create_dir_all(shared_dir)
+                .map_err(|e| format!("share: could not prepare {}: {e}", shared_dir.display()))?;
+        }
+        #[cfg(unix)]
+        let verified_inbox = if has_files {
+            if let (Some(inbox), Some(want_inode)) = (self.inbox.as_deref(), self.inbox_inode) {
+                Some((
+                    inbox,
+                    want_inode,
+                    open_verified_inbox(inbox, want_inode)
+                        .map_err(|e| format!("share: inbox verification failed: {e}"))?,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut created: Vec<std::path::PathBuf> = Vec::new();
+        let mut out = Vec::new();
+        for ((token, files), (_, now)) in self.copies.iter().zip(self.tokens.iter()) {
+            let mut answer = SharedFiles {
+                files: Vec::new(),
+                dropped: now.dropped,
+                pending: 0,
+            };
+            for (source, picked) in files {
+                let mut picked = picked.clone();
+                let mut created_local: Option<std::path::PathBuf> = None;
+                let result: std::io::Result<u64> = (|| {
+                    use std::io::Read;
+                    #[cfg(unix)]
+                    let from = if let Some((inbox, want_inode, _dir_file)) = &verified_inbox {
+                        open_regular_in_verified_inbox(inbox, *want_inode, source)?
+                    } else {
+                        open_regular_source(source)?
+                    };
+                    #[cfg(not(unix))]
+                    let from = open_regular_source(source)?;
+                    let mut limited = from.take(FILE_CAP + 1);
+                    let (mut to, local) = create_unique_destination(shared_dir, &mut picked.path)?;
+                    created_local = Some(local);
+                    let copied = std::io::copy(&mut limited, &mut to)?;
+                    if copied <= FILE_CAP {
+                        to.sync_all()?;
+                    }
+                    Ok(copied)
+                })();
+                match result {
+                    Ok(size) if size <= FILE_CAP => {
+                        picked.size = size as f64;
+                        if let Some(local) = created_local {
+                            created.push(local);
+                        }
+                        answer.files.push(picked);
+                    }
+                    Ok(_) => {
+                        if let Some(local) = created_local {
+                            let _ = std::fs::remove_file(local);
+                        }
+                        answer.dropped += 1;
+                    }
+                    Err(e) => {
+                        if let Some(local) = created_local {
+                            let _ = std::fs::remove_file(local);
+                        }
+                        for path in created {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        return Err(format!("share: could not land {}: {e}", source.display()));
+                    }
+                }
+            }
+            if let Err(e) = answer.validate() {
+                for path in created {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(format!("share: refused: {e}"));
+            }
+            out.push((token.clone(), answer));
+        }
+        if !created.is_empty() {
+            for dir in &dirs_to_sync {
+                if let Err(e) = sync_directory(dir) {
+                    for path in created {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return Err(format!("share: could not sync {}: {e}", dir.display()));
+                }
+            }
+        }
+        Ok((out, created))
+    }
+
+    /// Makes each bounded copy (removing its source when `moving`), and answers each
+    /// token's files as they now are: those that failed are dropped.
+    /// `shared_dir` is the host's directory for `app:/tmp/shared/`.
+    pub fn copy(
+        &mut self,
+        shared_dir: &std::path::Path,
+        moving: bool,
+    ) -> Vec<(String, SharedFiles)> {
+        self.copy_with(shared_dir, moving, |_| None)
+    }
+
+    /// [`Claimed::copy`], reading a source from what `opened` answers for
+    /// it when it answers one: a file the host already holds open, which
+    /// opening its path again would not reach (Android's descriptors).
+    pub fn copy_with(
+        &mut self,
+        shared_dir: &std::path::Path,
+        moving: bool,
+        opened: impl Fn(&std::path::Path) -> Option<std::fs::File>,
+    ) -> Vec<(String, SharedFiles)> {
+        let mut out = Vec::new();
+        for ((token, files), (_, now)) in self.copies.iter_mut().zip(self.tokens.iter()) {
+            let mut answer = SharedFiles {
+                files: Vec::new(),
+                dropped: now.dropped,
+                pending: 0,
+            };
+            let _ = std::fs::create_dir_all(shared_dir);
+            for (source, mut picked) in files.drain(..) {
+                let local = shared_dir.join(picked.path.trim_start_matches(SHARED));
+                let copied = opened(&source)
+                    .map(Ok)
+                    .unwrap_or_else(|| std::fs::File::open(&source))
+                    .and_then(|from| {
+                        use std::io::Read;
+                        let mut limited = from.take(FILE_CAP + 1);
+                        let mut to = std::fs::File::create(&local)?;
+                        std::io::copy(&mut limited, &mut to)
+                    });
+                match copied {
+                    Ok(size) if size <= FILE_CAP => {
+                        picked.size = size as f64;
+                        if moving {
+                            let _ = std::fs::remove_file(&source);
+                        }
+                        answer.files.push(picked);
+                    }
+                    _ => {
+                        let _ = std::fs::remove_file(&local);
+                        answer.dropped += 1;
+                    }
+                }
+            }
+            out.push((token.clone(), answer));
+        }
+        out
+    }
+}
+
+fn create_unique_destination(
+    shared_dir: &std::path::Path,
+    app_path: &mut String,
+) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
+    let base_rel = app_path.trim_start_matches(SHARED).to_string();
+    for attempt in 0u64..1024 {
+        let rel = if attempt == 0 {
+            base_rel.clone()
+        } else {
+            match base_rel.rsplit_once('.') {
+                Some((stem, ext)) => format!("{stem}-{attempt}.{ext}"),
+                None => format!("{base_rel}-{attempt}"),
+            }
+        };
+        let local = shared_dir.join(&rel);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(unix_o_nofollow());
+        }
+        match opts.open(&local) {
+            Ok(file) => {
+                if attempt > 0 {
+                    *app_path = format!("{SHARED}{rel}");
+                }
+                return Ok((file, local));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique destination under app:/tmp/shared/",
+    ))
+}
+
+#[cfg(unix)]
+const fn unix_o_nofollow() -> i32 {
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o400000
+    }
+}
+
+#[cfg(unix)]
+const fn unix_o_nonblock() -> i32 {
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o4000
+    }
+}
+
+#[cfg(unix)]
+const fn unix_o_directory() -> i32 {
+    #[cfg(target_vendor = "apple")]
+    {
+        0x0010_0000
+    }
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))]
+    {
+        0x0002_0000
+    }
+    #[cfg(target_os = "netbsd")]
+    {
+        0x0020_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0o40000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o200000
+    }
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true)
+        .custom_flags(unix_o_nonblock() | unix_o_directory() | unix_o_nofollow());
+    opts.open(dir)
+}
+
+#[cfg(unix)]
+fn open_verified_inbox(
+    dir: &std::path::Path,
+    want_inode: (u64, u64),
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let file = open_dir_nofollow(dir)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || (meta.dev(), meta.ino()) != want_inode {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "inbox directory inode changed",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_regular_in_verified_inbox(
+    inbox: &std::path::Path,
+    want_inode: (u64, u64),
+    source: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    if source.parent() != Some(inbox) || source.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "attachment path escapes verified inbox",
+        ));
+    }
+    let _dir = open_verified_inbox(inbox, want_inode)?;
+    let file = open_regular_source(source)?;
+    let file_meta = file.metadata()?;
+    let dir_meta = std::fs::symlink_metadata(inbox)?;
+    if !dir_meta.is_dir() || (dir_meta.dev(), dir_meta.ino()) != want_inode {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "inbox directory inode changed during open",
+        ));
+    }
+    let path_meta = std::fs::symlink_metadata(source)?;
+    if !path_meta.is_file()
+        || (path_meta.dev(), path_meta.ino()) != (file_meta.dev(), file_meta.ino())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "attachment inode changed during open",
+        ));
+    }
+    Ok(file)
+}
+
+fn open_regular_source(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_o_nonblock() | unix_o_nofollow());
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "attachment is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn sync_directory(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        open_dir_nofollow(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+impl SharedFiles {
+    /// Refuses a path outside `app:/tmp/shared/` or a count past what a
+    /// share could carry.
+    pub fn validate(&self) -> Result<(), String> {
+        for f in &self.files {
+            let rest = f
+                .path
+                .strip_prefix(SHARED)
+                .ok_or_else(|| format!("{} is not under {SHARED}", f.path))?;
+            if rest.is_empty() || rest.contains('/') || rest.contains("..") {
+                return Err(format!("{} is not one file under {SHARED}", f.path));
+            }
+        }
+        if self.files.len() + self.dropped as usize + self.pending as usize > 10_000 {
+            return Err("more files than a share carries".into());
+        }
+        Ok(())
+    }
+}
+
+impl<D: DataSource> Runner<D> {
+    /// Claims a share that arrives while the app runs (D2, D3) for `target`,
+    /// from this launch's claims, and journals what arrived. The host then
+    /// sets each of [`Claimed::tokens`], delivers the location, makes the
+    /// copies ([`Claimed::copy`]) and sets each token again with what
+    /// landed. `None` when the app declares no routes.
+    pub fn claim_share(&mut self, target: &ShareTarget, share: Pending) -> Option<Claimed> {
+        let seed = self.place().seed;
+        let Some(router) = self.router.as_deref() else {
+            self.log("share: refused: the app declares no routes, so no route reads a share");
+            return None;
+        };
+        let claimed = router.claims(seed).claim(target, share);
+        self.log(claimed.line.clone());
+        Some(claimed)
+    }
+
+    /// Like [`Runner::claim_share`], but fails instead of dropping an inbox
+    /// attachment whose metadata cannot be read.
+    pub fn claim_share_checked(
+        &mut self,
+        target: &ShareTarget,
+        share: Pending,
+    ) -> Result<Claimed, String> {
+        let seed = self.place().seed;
+        let Some(router) = self.router.as_deref() else {
+            let msg = "share: refused: the app declares no routes, so no route reads a share";
+            self.log(msg);
+            return Err(msg.into());
+        };
+        let claimed = router.claims(seed).claim_checked(target, share)?;
+        self.log(claimed.line.clone());
+        Ok(claimed)
+    }
+
+    /// What the host copied of a share so far, under its tokens (D3): updates
+    /// every `(token, files)` atomically and evaluates readers of `sharedFiles`
+    /// in a single commit. Called once before the files land (all `pending`)
+    /// and again as they do; a cold share sets its tokens before the boot
+    /// instead ([`crate::time::Launch::shared`]). If validation fails on any
+    /// entry or the commit fails, every token is left at its prior value.
+    pub fn set_shared<'a>(
+        &mut self,
+        updates: impl IntoIterator<Item = (&'a str, SharedFiles)>,
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
+        let updates: Vec<(&'a str, SharedFiles)> = updates.into_iter().collect();
+        for (token, files) in &updates {
+            if !is_token(token) {
+                self.log(format!("share: refused: {token:?} is not a share token"));
+                return Ok(None);
+            }
+            if let Err(why) = files.validate() {
+                self.log(format!("share: refused: {why}"));
+                return Ok(None);
+            }
+        }
+        let Some(router) = self.router.as_deref() else {
+            self.log("share: refused: the app declares no routes, so no route reads a share");
+            return Ok(None);
+        };
+        let mut previous = Vec::with_capacity(updates.len());
+        let mut lines = Vec::with_capacity(updates.len());
+        for (token, files) in &updates {
+            if let Some(prev) = router.share(token, Some(files.value())) {
+                previous.push((*token, prev));
+                lines.push(format!(
+                    "share: {} files set, {} pending, {} dropped",
+                    files.files.len(),
+                    files.pending,
+                    files.dropped
+                ));
+            }
+        }
+        if previous.is_empty() {
+            return Ok(None);
+        }
+        match self.commit_again(Vec::new(), "shared") {
+            Ok(receipt) => {
+                for line in lines {
+                    self.log(line);
+                }
+                Ok(Some(receipt))
+            }
+            Err(err) => {
+                if let Some(router) = self.router.as_deref() {
+                    for (token, prev) in previous.into_iter().rev() {
+                        let _ = router.share(token, prev);
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Clears a previously staged share token value (used to roll back a failed
+    /// navigation before any commit lands).
+    pub fn clear_shared(&mut self, token: &str) {
+        if let Some(router) = self.router.as_deref() {
+            let _ = router.share(token, None);
+        }
+    }
+
+    pub(crate) fn begin_share_claim_inner(&mut self, token: &str) {
+        if let Some(router) = self.router.as_deref() {
+            router.begin_share_claim(token);
+        }
+    }
+
+    pub(crate) fn finish_share_claim_inner(&mut self, token: &str) -> bool {
+        self.router
+            .as_deref()
+            .is_some_and(|router| router.finish_share_claim(token))
+    }
+
+    pub(crate) fn has_share_visit_inner(&self, token: &str) -> bool {
+        self.router
+            .as_deref()
+            .is_some_and(|router| router.has_share_visit(token))
+    }
+
+    pub(crate) fn has_live_share_uuid_inner(&self, uuid: &str) -> bool {
+        let Some(canonical) = crate::share_ack::canonical_uuid(uuid) else {
+            return false;
+        };
+        self.router
+            .as_deref()
+            .is_some_and(|router| router.has_live_share_uuid(&canonical))
+    }
+
+    pub(crate) fn clear_share_id_inner(&mut self, token: &str) {
+        if let Some(router) = self.router.as_deref() {
+            router.unregister_share_id_token(token);
+        }
+    }
+
+    pub(crate) fn stage_share_id_inner(&mut self, token: &str, uuid: &str, file_tokens: &[String]) {
+        if let (Some(canonical), Some(router)) = (
+            crate::share_ack::canonical_uuid(uuid),
+            self.router.as_deref(),
+        ) {
+            if is_token(token) {
+                router.bind_share_id(token, &canonical, file_tokens);
+            }
+        }
+    }
+
+    pub(crate) fn bind_share_id_inner(
+        &mut self,
+        token: &str,
+        uuid: &str,
+        file_tokens: &[String],
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
+        let Some(canonical) = crate::share_ack::canonical_uuid(uuid) else {
+            return Ok(None);
+        };
+        if !is_token(token) {
+            return Ok(None);
+        }
+        let Some(router) = self.router.as_deref() else {
+            return Ok(None);
+        };
+        if !router.bind_share_id(token, &canonical, file_tokens) {
+            return Ok(None);
+        }
+        match self.commit_again(Vec::new(), "shared") {
+            Ok(receipt) => Ok(Some(receipt)),
+            Err(err) => {
+                if let Some(router) = self.router.as_deref() {
+                    router.unbind_share_id(token, &canonical);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn revoke_share_inner(
+        &mut self,
+        uuid: &str,
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
+        let Some(canonical) = crate::share_ack::canonical_uuid(uuid) else {
+            return Ok(None);
+        };
+        let Some(router) = self.router.as_deref() else {
+            return Ok(None);
+        };
+        if !router.revoke_share_id(&canonical) {
+            return Ok(None);
+        }
+        self.commit_again(Vec::new(), "shared").map(Some)
+    }
+}
+
+#[cfg(test)]
+#[path = "shared_tests.rs"]
+mod tests;

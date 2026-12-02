@@ -1,0 +1,17 @@
+name = "contract-semantics"
+defaultTargets = ["Contract", "Apps"]
+
+# The library is compiled to native code so a generated program's `main`,
+# run with `lean --run`, calls the interpreter natively.
+[[lean_lib]]
+name = "Contract"
+precompileModules = true
+# Lazy equation and splitter generation uses this command-line budget;
+# a proof's `set_option` does not reach it.
+leanOptions = { maxHeartbeats = 800000 }
+
+# Real apps' embeddings (`contract lean`, kept current by `difftest apps`)
+# and the invariants proved of them.
+[[lean_lib]]
+name = "Apps"
+globs = ["Apps.+"]

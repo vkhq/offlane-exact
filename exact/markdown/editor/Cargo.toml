@@ -1,0 +1,20 @@
+# The WYSIWYG Markdown editor's rules, shared by every host that edits.
+# @ref LLP 1045 D1/D5 — optional: its own wasm on the web, fetched only when
+# a Markdown textarea mounts, so an app without one never downloads it.
+[package]
+name = "exact-markdown-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hidden-marker Markdown editing over the source string: caret rules, input rules, undo and the drawn lines"
+publish = false
+
+[lib]
+name = "exact_markdown_editor"
+# rlib alone: Cargo names a cdylib package's rlib without its unit hash, so
+# two builds in one target would share one rlib that exact-apple links. The
+# web's wasm is a generated crate over this one (host/web-js/module.mjs).
+crate-type = ["rlib"]
+
+[dependencies]
+exact-markdown = { path = ".." }

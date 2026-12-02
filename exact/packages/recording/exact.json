@@ -1,0 +1,145 @@
+{
+  "kind": "interface",
+  "name": "@exact/recording",
+  "version": "1.0.0",
+  "uses": "@exact/media-capture@1.0.0",
+  "grants": [
+    "device.microphone"
+  ],
+  "substitute": "implementation",
+  "views": {
+    "audio-waveform": {
+      "props": {
+        "track": {
+          "type": "handle<track>",
+          "binds": true
+        },
+        "tint": "option<string>"
+      },
+      "displayed": true
+    }
+  },
+  "shapes": {
+    "MediaRecorderInfo": {
+      "id": "string",
+      "state": "enum<inactive|recording|paused>",
+      "mimeType": "string",
+      "audioBitsPerSecond": "option<number>",
+      "path": "string",
+      "duration": "number",
+      "reason": "option<enum<requested|interrupted|media-reset|background|track-ended|error|session-ended|max-duration>>",
+      "error": "option<string>",
+      "result": "option<RecordedMedia>"
+    },
+    "RecordedMedia": {
+      "path": "string",
+      "mimeType": "string",
+      "duration": "number",
+      "size": "number",
+      "width": "option<number>",
+      "height": "option<number>",
+      "frameRate": "option<number>"
+    },
+    "AudioLevel": {
+      "audioLevel": "number",
+      "totalAudioEnergy": "number",
+      "totalSamplesDuration": "number",
+      "levels": "number[]"
+    },
+    "TypeSupport": {
+      "type": "string",
+      "supported": "bool"
+    }
+  },
+  "names": [
+    {
+      "send": "startMediaRecorder",
+      "grants": [],
+      "origin": "app",
+      "foreground": true,
+      "inCall": true,
+      "options": {
+        "stream": "handle<stream>",
+        "mimeType": "option<string>",
+        "audioBitsPerSecond": "option<number>",
+        "audioBitrateMode": "option<enum<constant|variable>>",
+        "path": {
+          "type": "path",
+          "access": "write",
+          "for": "recorder"
+        },
+        "maxDuration": "option<number>"
+      },
+      "answers": "MediaRecorderInfo",
+      "handles": {
+        "id": "recorder"
+      }
+    },
+    {
+      "send": "pauseMediaRecorder",
+      "grants": [],
+      "options": {
+        "recorder": "handle<recorder>"
+      },
+      "answers": "MediaRecorderInfo"
+    },
+    {
+      "send": "resumeMediaRecorder",
+      "grants": [],
+      "origin": "app",
+      "foreground": true,
+      "options": {
+        "recorder": "handle<recorder>"
+      },
+      "answers": "MediaRecorderInfo"
+    },
+    {
+      "send": "stopMediaRecorder",
+      "grants": [],
+      "options": {
+        "recorder": "handle<recorder>"
+      },
+      "answers": "RecordedMedia"
+    },
+    {
+      "source": "mediaRecorderState",
+      "grants": [],
+      "live": true,
+      "poll": "interval",
+      "options": {
+        "recorder": "handle<recorder>",
+        "interval": "option<number>"
+      },
+      "answers": "MediaRecorderInfo"
+    },
+    {
+      "source": "isTypeSupported",
+      "grants": [],
+      "options": {
+        "type": "string"
+      },
+      "answers": "TypeSupport"
+    },
+    {
+      "source": "audioLevel",
+      "live": true,
+      "poll": {
+        "option": "interval",
+        "default": 50
+      },
+      "grants": [
+        "device.microphone"
+      ],
+      "options": {
+        "track": "handle<track>",
+        "interval": "option<number>",
+        "history": "option<number>"
+      },
+      "answers": "AudioLevel",
+      "sync": {
+        "name": "audioLevelSync",
+        "from": "read"
+      }
+    }
+  ]
+}

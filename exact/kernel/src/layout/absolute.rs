@@ -1,0 +1,270 @@
+//! A change inside an absolutely positioned box replays at its containing
+//! block. What such a box and everything in it are sized by asks nothing of
+//! the block's other content, and nothing the block's ancestors asked of the
+//! block (its intrinsic sizes, its baselines) reads an absolutely positioned
+//! child, so replaying the block's saved final layout settles the change, and
+//! the ancestors keep their caches unless the replay's output differs, its
+//! scrollable overflow included. A step strip's playhead dot, made and
+//! dropped in another cell eight times a second, laid the whole page out
+//! each time, through every fit-content probe on the way up.
+use super::*;
+
+/// What changed since the last layout that decides it.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Changes {
+    /// Each parent's children in flow before its first child-list change.
+    before: IdMap<NodeId, Vec<NodeId>>,
+    /// Boxes made since: no flow held them.
+    made: IdSet<NodeId>,
+    /// Boxes already laid out whose position changed: they may have joined
+    /// or left their parent's flow.
+    repositioned: IdSet<NodeId>,
+    /// Boxes marked dirty for their own content (a text, an intrinsic size).
+    dirtied: IdSet<NodeId>,
+    /// The containing blocks this layout's changes replay at, which keep
+    /// their flow's layout (`mark_contained`).
+    pub(super) placing: IdSet<NodeId>,
+    /// Boxes whose engine style changed in its size alone since the last
+    /// layout (`resized_alone`).
+    pub(super) resized: IdSet<NodeId>,
+    /// The boundaries whose replay may place such children of theirs alone,
+    /// their flow otherwise kept (Taffy's patch 96).
+    pub(super) resizing: IdSet<NodeId>,
+    /// The boundaries the last layout replayed that kept their flow.
+    #[cfg(test)]
+    pub(super) placed_alone: usize,
+    /// The boxes that do not clip which this layout kept as their replays
+    /// left them, for `replay::check`.
+    #[cfg(debug_assertions)]
+    pub(super) kept_fixed: Vec<NodeId>,
+}
+
+/// Whether two layouts of one box, of `border`, reach as far in its parent's
+/// scrollable overflow: their border box and their overflow past it agree
+/// (Taffy's `compute_scrollable_overflow_contribution`, which offsets the
+/// overflow, kept from the padding box's corner, by the border). Overflow
+/// inside the border box reaches no further.
+pub(super) fn same_reach(
+    a: &taffy::tree::LayoutOutput,
+    b: &taffy::tree::LayoutOutput,
+    border: taffy::Rect<f32>,
+) -> bool {
+    let reach = |o: &taffy::tree::LayoutOutput| {
+        let r = o.scrollable_overflow_rect.rect();
+        [
+            (r.left + border.left).min(0.0).to_bits(),
+            (r.right + border.left).max(o.size.width).to_bits(),
+            (r.top + border.top).min(0.0).to_bits(),
+            (r.bottom + border.top).max(o.size.height).to_bits(),
+        ]
+    };
+    a.size == b.size
+        && a.scrollable_overflow_rect.is_reversed() == b.scrollable_overflow_rect.is_reversed()
+        && reach(a) == reach(b)
+}
+
+impl Changes {
+    pub(super) fn clear(&mut self) {
+        self.before.clear();
+        self.made.clear();
+        self.repositioned.clear();
+        self.dirtied.clear();
+    }
+}
+
+impl LayoutTree {
+    /// `children` in their parent's flow, a bar among them: it is laid out
+    /// absolutely, and its depth is in its parent's size (LLP 1123 D12).
+    fn in_flow(&self, children: impl Iterator<Item = NodeId>) -> Vec<NodeId> {
+        children
+            .filter(|c| {
+                self.taffy
+                    .style(*c)
+                    .is_ok_and(|s| !s.position.is_out_of_flow() || s.rare.bar.is_some())
+            })
+            .collect()
+    }
+
+    /// What a boundary replays: a containing block's saved final layout
+    /// whatever its ancestors asked of it (its overflow, which reaches them,
+    /// is compared after), else the record while they asked nothing else.
+    pub(super) fn replay_record(
+        &self,
+        node: NodeId,
+        block: bool,
+    ) -> Option<(LayoutInput, taffy::tree::LayoutOutput)> {
+        match block {
+            true => self.taffy.saved_layout(node),
+            false => self.taffy.last_layout_input(node),
+        }
+    }
+
+    /// Clear caches from `node` up to `boundary`, inclusive, or, where
+    /// `boundary` is the containing block `node`'s change is confined to
+    /// (`absolute_boundary`), up to the box it holds absolutely alone: the
+    /// block's flow keeps its layout, and its replay lays out only what it
+    /// holds so (`replay`). A `resized` item clears its own alone.
+    pub(super) fn mark_contained(
+        &mut self,
+        node: NodeId,
+        boundary: NodeId,
+        block: bool,
+        resized: bool,
+    ) {
+        if resized {
+            self.absolute.resizing.insert(boundary);
+            return self.taffy.mark_dirty_to(node, node);
+        }
+        if !block {
+            return self.taffy.mark_dirty_to(node, boundary);
+        }
+        let mut below = node;
+        while let Some(parent) = self.taffy.parent(below).filter(|&p| p != boundary) {
+            below = parent;
+        }
+        if node != boundary {
+            self.taffy.mark_dirty_to(node, below);
+        }
+    }
+
+    /// Whether `style`, `node`'s new engine style, differs from its current
+    /// one in its size across its parent's main axis alone (along it, an
+    /// item's size moves its siblings), and every change since the last
+    /// layout did.
+    pub(super) fn resized_alone(&self, node: NodeId, style: &mut taffy::Style) -> bool {
+        let Ok(old) = self.taffy.style(node) else {
+            return false;
+        };
+        let Some(parent) = self
+            .taffy
+            .parent(node)
+            .and_then(|p| self.taffy.style(p).ok())
+        else {
+            return false;
+        };
+        let alone = !self.deferred.contains_key(&node) || self.absolute.resized.contains(&node);
+        let size = std::mem::replace(&mut style.size, old.size);
+        use taffy::FlexDirection::{Row, RowReverse};
+        let main = match parent.flex_direction {
+            Row | RowReverse => size.width == old.size.width,
+            _ => size.height == old.size.height,
+        };
+        let alone = alone && main && size != old.size && *style == *old;
+        style.size = size;
+        alone
+    }
+
+    /// Whether `node` is under another root than `root`, one laid out before.
+    pub(super) fn under_another(&self, node: NodeId, root: NodeId) -> bool {
+        let mut top = node;
+        while let Some(parent) = self.taffy.parent(top) {
+            top = parent;
+        }
+        top != root && self.offers.contains_key(&top)
+    }
+
+    /// Before `parent`'s children change: its children in flow, the first time.
+    pub(super) fn children_changing(&mut self, parent: NodeId) {
+        if !self.absolute.before.contains_key(&parent) {
+            let before = self.in_flow(self.taffy.child_ids(parent));
+            self.absolute.before.insert(parent, before);
+        }
+    }
+
+    /// A box was made, repositioned or dirtied for its own content.
+    pub(super) fn made(&mut self, node: NodeId) {
+        self.absolute.made.insert(node);
+    }
+    pub(super) fn repositioned(&mut self, node: NodeId) {
+        if !self.absolute.made.contains(&node) {
+            self.absolute.repositioned.insert(node);
+            // Its parent's flow may have changed, whatever its children are
+            // by the layout (a box made absolute, then dropped).
+            if let Some(parent) = self.taffy.parent(node) {
+                self.absolute.dirtied.insert(parent);
+            }
+        }
+    }
+    pub(super) fn dirtied(&mut self, node: NodeId) {
+        self.absolute.dirtied.insert(node);
+    }
+
+    /// Whether `node`'s only change is to which absolutely positioned
+    /// children it has.
+    fn only_absolute_children(&self, node: NodeId) -> bool {
+        let Some(before) = self.absolute.before.get(&node) else {
+            return false;
+        };
+        !self.absolute.dirtied.contains(&node)
+            && !self
+                .taffy
+                .child_ids(node)
+                .any(|c| self.absolute.repositioned.contains(&c))
+            && self.in_flow(self.taffy.child_ids(node)) == *before
+    }
+
+    /// The containing block a source's change replays at when the change is
+    /// confined to what the block holds absolutely: the source itself, when
+    /// only its absolutely positioned children came or went, else the parent
+    /// of the nearest absolutely positioned box at or above the source. The
+    /// block is a positioned (it contains them) flex or grid container, not
+    /// the root, not restyled, repositioned, dirty or on a hoist's path, has a
+    /// saved final layout, and is shown under `root`.
+    pub(super) fn absolute_boundary(
+        &self,
+        source: NodeId,
+        root: NodeId,
+        deferred: &IdMap<NodeId, bool>,
+    ) -> Option<NodeId> {
+        let restyled = |n| deferred.get(&n) == Some(&true);
+        let block = if !restyled(source) && self.only_absolute_children(source) {
+            source
+        } else {
+            let mut at = source;
+            // A bar is no out-of-flow box here: its parent's size holds it
+            let pos = loop {
+                let s = self.taffy.style(at).ok()?;
+                if s.position.is_out_of_flow()
+                    && s.rare.bar.is_none()
+                    && !self.absolute.repositioned.contains(&at)
+                {
+                    break s.position;
+                }
+                at = self.taffy.parent(at)?;
+            };
+            let parent = self.taffy.parent(at)?;
+            if pos == taffy::Position::Fixed && !self.fixed_cb(parent) {
+                return None;
+            }
+            parent
+        };
+        // Static: it does not contain them. A block container's children's
+        // margins may collapse through it with its parent's, so only a flex
+        // or grid container, a formatting context of its own, replays. The
+        // root's replay is the root pass.
+        let style = self.taffy.style(block).ok()?;
+        if style.position == taffy::Position::Static
+            || !matches!(style.display, taffy::Display::Flex | taffy::Display::Grid)
+            || block == root
+            || restyled(block)
+            || self.absolute.repositioned.contains(&block)
+            || self.hoist_paths.contains(&block)
+            || self.hoist_paths_prior.contains(&block)
+            || self.taffy.dirty(block).unwrap_or(true)
+            || self.taffy.saved_layout(block).is_none()
+        {
+            return None;
+        }
+        let mut at = Some(block);
+        while let Some(n) = at {
+            if self.taffy.style(n).ok()?.display == taffy::Display::None {
+                return None;
+            }
+            if n == root {
+                return Some(block);
+            }
+            at = self.taffy.parent(n);
+        }
+        None
+    }
+}

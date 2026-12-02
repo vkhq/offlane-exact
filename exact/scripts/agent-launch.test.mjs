@@ -1,0 +1,1490 @@
+// The drive's launch facts (agent-launch.mjs `launchFacts`, LLP 1027.000.000 D3), and the browser it finds; the fixed
+// defaults and overrides are host/web/agent.test.mjs's "launch setup" test.
+import { test, expect } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { PINNED_RUST } from './app.mjs';
+import { Cdp, agentPage, chromium, chromiumBuilds, launchFacts, launchEnvironment, parseFlags, launchLog, launchFailure, webPort, pollUntil } from './agent-launch.mjs';
+import { PassThrough } from 'node:stream';
+import { placeReporter } from '../host/web/navigation/environment.js';
+
+for (const unexpected of [false, true]) test(`Windows carrier cleanup kills only its recorded pipe owners (unexpected exit: ${unexpected})`, async () => {
+  const { windowsCarrier } = await import('./agent-android.mjs');
+  const child = new EventEmitter(), killed = [];
+  child.kill = signal => { killed.push([10, signal]); child.emit('exit', null, signal); return true; };
+  windowsCarrier(child, (pid, signal) => killed.push([pid, signal]));
+  child.emit('message', { adbPipe: 11 });
+  child.emit('message', { adbPipe: 12 });
+  child.emit('message', { adbPipe: 12, exited: true });
+  child.emit('message', { reverse: 13 });
+  if (unexpected) child.emit('exit', 1, null); else expect(child.kill('SIGKILL')).toBe(true);
+  expect(killed).toEqual(unexpected ? [[11, 'SIGKILL']] : [[11, 'SIGKILL'], [10, 'SIGKILL']]);
+  // A spawn notification already in flight when the carrier died still owns a pipe.
+  child.emit('message', { adbPipe: 14 });
+  expect(killed.at(-1)).toEqual([14, 'SIGKILL']);
+});
+
+for (const alreadyExited of [false, true]) test(`closing a carrier bounds inherited pipes left open (already exited: ${alreadyExited})`, async () => {
+  const { closeStdio } = await import('./agent-stdio.mjs');
+  const child = new EventEmitter();
+  Object.assign(child, { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    exitCode: alreadyExited ? 1 : null, signalCode: null });
+  let killed = false, released = false;
+  child.kill = () => { killed = true; child.signalCode = 'SIGKILL'; child.emit('exit', null, 'SIGKILL'); };
+  const closed = once(child, 'close');
+  try {
+    await closeStdio(child, closed, () => { released = true; });
+    expect(killed).toBe(!alreadyExited);
+    expect(released).toBe(true);
+    expect(child.stdout.destroyed).toBe(true);
+    expect(child.stderr.destroyed).toBe(true);
+  } finally { for (const stream of [child.stdin, child.stdout, child.stderr]) stream.destroy(); child.emit('close'); }
+}, 7000);
+
+// Every browser carrier opens the page with the same query (LLP 1146 D4): the drive's auth fixture among it.
+test('a web drive opens its page with the facts, its auth fixture, storage and hatches', () => {
+  const page = agentPage(new URL('http://127.0.0.1:9/'), { facts: { epoch: '0' }, storage: 'drive', env: { EXACT_AUTH_FIXTURE: 'http://127.0.0.1:4400', EXACT_HATCHES: 'off' } });
+  expect(Object.fromEntries(page.searchParams)).toEqual({ agent: '1', epoch: '0', authFixture: 'http://127.0.0.1:4400', storage: 'drive', hatches: 'off' });
+  const plain = agentPage(new URL('http://127.0.0.1:9/'), { facts: {}, storage: undefined, env: { EXACT_HATCHES: 'on' } });
+  expect(Object.fromEntries(plain.searchParams)).toEqual({ agent: '1' });
+});
+
+test('simulator drives reject --phone and preserve explicit --sim selection', () => {
+  for (const host of ['ios', 'host-ios']) {
+    expect(() => parseFlags([host, '--phone', 'other-lane', 'tree'])).toThrow('--phone needs --device; for a simulator use --sim');
+    expect(parseFlags([host, '--sim', 'our-lane', 'tree']).flags.sim).toBe('our-lane');
+  }
+  expect(parseFlags(['ios', '--device', '--phone', 'phone', 'tree']).flags.phone).toBe('phone');
+  expect(parseFlags(['trace', '--phone', 'phone']).flags.phone).toBe('phone');
+});
+
+// A missing value was read as the flag's default: `--url` last drove this checkout's build, `--app` last the default app.
+test('a flag that takes a value is refused by name when the value is missing or another flag', () => {
+  const valued = ['--world', '--plan', '--app', '--browser', '--test', '--session', '--open', '--url', '--seed', '--locale', '--format-locale',
+    '--time-zone', '--epoch', '--timing', '--touch', '--chrome', '--phone', '--sim', '--storage', '--port', '--pid', '--out', '--fail-fetch',
+    '--permission', '--notification', '--wake', '--call', '--bind', '--home'];
+  for (const flag of valued) {
+    expect(() => parseFlags(['web', 'tree', flag])).toThrow(`${flag} needs a value`);
+    expect(() => parseFlags(['web', flag, '--json', 'tree'])).toThrow(`${flag} needs a value`);
+  }
+  expect(parseFlags(['web', '--seed', '-3', 'tree']).flags.seed).toBe(-3);
+  expect(parseFlags(['web', '--app', 'shelf', '--url', 'http://127.0.0.1:9/', 'tree']).flags).toMatchObject({ app: 'shelf', url: 'http://127.0.0.1:9/' });
+});
+
+test('polling host I/O waits for a cold guest and bounds a hung guest', async () => {
+  let time = 0, reads = 0;
+  const clock = { now: () => time, pause: async ms => { time += ms; } };
+  const loaded = await pollUntil(() => ({ loading: time < 2500 }), value => !value.loading, clock);
+  expect(loaded.loading).toBe(false);
+  expect(time).toBe(2500);
+  time = 0;
+  const stuck = await pollUntil(() => ({ loading: true, read: ++reads }), value => !value.loading, { ...clock, bound: 100 });
+  expect(time).toBe(100);
+  expect(stuck).toEqual({ loading: true, read: 3 });
+});
+
+// The Region's format apart from the language (`exactTime().formatLocale`): unsaid, no host is told one and each
+// answers the locale; said, it reaches the native hosts' environment and the page, as the fourth place field.
+test('--format-locale reaches every host, and is left out when unsaid', () => {
+  const regional = launchFacts(parseFlags(['web', '--format-locale', 'en-kr', 'tree']).flags);
+  expect(regional.formatLocale).toBe('en-KR');
+  expect(launchEnvironment(regional).EXACT_AGENT_FORMAT_LOCALE).toBe('en-KR');
+  expect(launchEnvironment(launchFacts({})).EXACT_AGENT_FORMAT_LOCALE).toBeUndefined();
+  expect(placeReporter(new URLSearchParams({agent: '1', ...regional}))().split('\0')).toEqual(['en-US', 'UTC', '1', 'en-KR']);
+  expect(() => launchFacts({formatLocale: 'en_KR'})).toThrow();
+});
+
+test('drive clock warnings compare explicit and default epochs with the actual backend clock', async () => {
+  const { driveNotes } = await import('./agent-test.mjs');
+  const { backendClock, backendClockNote } = await import('./agent-backend-clock.mjs');
+  const epoch = Date.parse('2026-01-01T00:00:00Z');
+  expect(backendClockNote(epoch, epoch + 86_400_000, 'http://backend')).toBe(null);
+  expect(backendClockNote(epoch, epoch - 86_400_001, 'http://backend')).toContain('differs from the backend clock');
+  expect(backendClockNote(epoch, null, 'http://backend')).toBe(null);
+  const server = Bun.serve({port:0,fetch:()=>Response.json({storeId:'test',now:epoch + 86_400_001})});
+  const say = console.error, warnings = [];
+  try {
+    expect(await backendClock(server.url.origin)).toBe(epoch + 86_400_001);
+    console.error = line => warnings.push(line);
+    const notes = driveNotes({launchFacts:{epoch}}, {host:'web',storage:'test',origins:[server.url.origin]});
+    await notes('state'); await notes('state');
+    expect(warnings.length).toBe(1);
+    expect(warnings[0]).toContain('differs from the backend clock');
+  }
+  finally { console.error = say; server.stop(true); }
+});
+
+test('bare fresh refusals explain roster seeding only when a deny-insert roster exists', async () => {
+  const {rosterRefusalNote} = await import('./agent-test.mjs');
+  const schema = 'table owners:\n  person: principal\n  insert <- deny\n';
+  const refused = new Map([['approve','NOT_OWNER: no owner']]);
+  expect(rosterRefusalNote({},schema,refused)).toContain('every privileged operation refused after `fresh`: seed roster tables');
+  expect(rosterRefusalNote({seed:'seed.json'},schema,refused)).toBe(null);
+  expect(rosterRefusalNote(null,schema,refused)).toBe(null);
+  expect(rosterRefusalNote({},schema,new Map())).toBe(null);
+  expect(rosterRefusalNote({},'table owners:\n    person: principal\n    insert <- deny -- roster\n',refused)).toContain('seed roster tables');
+  expect(rosterRefusalNote({},'table owners:\r\n    insert <- deny -- roster\r\n',refused)).toContain('seed roster tables');
+  expect(rosterRefusalNote({},'',refused)).toBe(null);
+  expect(rosterRefusalNote({},schema,new Map([['approve','invalid reply shape']]))).toBe(null);
+  expect(rosterRefusalNote({},schema,new Map([['approve','E_OFFLINE: offline']]))).toBe(null);
+});
+
+test('CDP reports transport closure once to event waiters without a pending request', () => {
+  for (const [stream, event, reason] of [
+    ['output', 'end', 'the DevTools pipe closed'],
+    ['output', 'error', 'the DevTools pipe failed: read failed'],
+    ['input', 'error', 'the DevTools pipe failed: write failed'],
+  ]) {
+    const input = new PassThrough(), output = new PassThrough(), cdp = new Cdp(input, output), observed = [];
+    try {
+      cdp.closeListeners.add(why => observed.push(why));
+      ({ input, output })[stream].emit(event, new Error(stream === 'output' ? 'read failed' : 'write failed'));
+      cdp.fail('later failure');
+      expect(cdp.pending.size).toBe(0);
+      expect(cdp.closed).toBe(reason);
+      expect(observed).toEqual([reason]);
+      expect(cdp.closeListeners.size).toBe(0);
+    } finally { input.destroy(); output.destroy(); }
+  }
+});
+const engineVersion = () => '1.2.3';
+function stampedWasm(stamp = {format: 1, version: engineVersion(), capabilities: ['sync-generation-v1']}) {
+  const leb = n => { const out = []; do { const b = n & 127; n >>>= 7; out.push(b | (n ? 128 : 0)); } while (n); return Buffer.from(out); };
+  const name = Buffer.from('snapback4.engine');
+  const body = Buffer.concat([leb(name.length), name, Buffer.isBuffer(stamp) ? stamp : Buffer.from(JSON.stringify(stamp))]);
+  return Buffer.concat([Buffer.from([0,97,115,109,1,0,0,0,0]), leb(body.length), body]);
+}
+import { timeReporter } from '../host/web/navigation/environment.js';
+// The Snapback device checks need the Snapback client (snapback4/), which this repository does not ship.
+const hasSnapback = existsSync(new URL('../snapback4/web/device-build.mjs', import.meta.url));
+
+// LLP 1107 D1: `--reader` and `--headless` are flags of the drive, which `main` hands to `open` as `reader`, and never
+// ops; neither sets EXACT_ANDROID_READER, which is how a script that opens a drive says it.
+test('--reader and --headless name the Android carrier as drive flags', () => {
+  const before = process.env.EXACT_ANDROID_READER;
+  try {
+    delete process.env.EXACT_ANDROID_READER;
+    expect(parseFlags(['android', '--app', 'shelf', 'tree']).flags.reader).toBeUndefined();
+    const { flags, rest } = parseFlags(['android', '--reader', '--app', 'shelf', 'tree']);
+    expect(flags.reader).toBe(true);
+    expect(rest).toEqual(['android', 'tree']);
+    expect(parseFlags(['android', '--headless', 'tree']).flags.reader).toBe(false);
+    expect(process.env.EXACT_ANDROID_READER).toBeUndefined();
+  } finally {
+    if (before === undefined) delete process.env.EXACT_ANDROID_READER; else process.env.EXACT_ANDROID_READER = before;
+  }
+});
+
+// A library the APK ships runs on a device with 16 KB pages outside page-size compatibility mode only with its LOAD
+// segments 16 KB aligned, which NDK r27 does not do by default. Cargo uses one rustflags source for a target: the
+// argument joins each one it may use, a `--config` for `build.rustflags`, and makes no new one (a game's
+// `-fp-contract=off` is in `build.rustflags`). A run for another target, or for the host, is left alone.
+test('the Android build links its libraries with 16 KB pages, beside the flags Cargo would use', async () => {
+  const { ANDROID_PAGE_SIZE: page, androidCargo } = await import('./cargo-check.mjs');
+  const abi = '-Clink-arg=-lc++abi', config = ['--config', `build.rustflags=["${page}","${abi}"]`];
+  const run = (env, args = ['build', '-p', 'app', '--target', 'aarch64-linux-android']) => {
+    const [, argv, { env: out }] = androidCargo('cargo', args, { env });
+    return { argv, flags: Object.fromEntries(['CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS', 'CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS'].filter((k) => out[k] !== undefined).map((k) => [k, out[k]])) };
+  };
+  expect(run({})).toEqual({ argv: ['build', '-p', 'app', '--target', 'aarch64-linux-android', ...config], flags: {} });
+  expect(run({}, ['rustc', '--target=aarch64-linux-android', '--', '-Cfoo']).argv).toEqual(['rustc', '--target=aarch64-linux-android', ...config, '--', '-Cfoo']);
+  expect(run({ CARGO_BUILD_RUSTFLAGS: '--cfg b' }).flags).toEqual({ CARGO_BUILD_RUSTFLAGS: '--cfg b' });
+  expect(run({ RUSTFLAGS: '-Cdebuginfo=1' }).flags).toEqual({ RUSTFLAGS: `-Cdebuginfo=1 ${page} ${abi}` });
+  expect(run({ RUSTFLAGS: '' }).flags).toEqual({ RUSTFLAGS: `${page} ${abi}` });
+  expect(run({ RUSTFLAGS: '-Cdebuginfo=1', CARGO_ENCODED_RUSTFLAGS: '--cfg\x1fa b' }).flags).toEqual({ RUSTFLAGS: '-Cdebuginfo=1', CARGO_ENCODED_RUSTFLAGS: `--cfg\x1fa b\x1f${page}\x1f${abi}` });
+  expect(run({ CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: '-llog' }).flags).toEqual({ CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: `-llog ${page} ${abi}` });
+  expect(run({ RUSTFLAGS: page, CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: `${page} ${abi}` }).flags).toEqual({ RUSTFLAGS: `${page} ${abi}`, CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: `${page} ${abi}` });
+  // The host's own runs (a game's lints) and other targets'.
+  for (const args of [['clippy', '-p', 'game', '--lib'], ['build', '--target', 'aarch64-apple-ios']]) {
+    const env = { RUSTFLAGS: '-Cdebuginfo=1' };
+    expect(androidCargo('cargo', args, { env })).toEqual(['cargo', args, { env }]);
+  }
+});
+
+// What the APK build reads before packaging a library: its smallest LOAD segment alignment.
+test('an ELF file\'s LOAD alignment is its smallest PT_LOAD p_align', async () => {
+  const { loadAlignment } = await import('./agent-android.mjs');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-elf-'));
+  try {
+    const elf = (aligns) => {
+      const bytes = Buffer.alloc(64 + 56 * aligns.length);
+      bytes.writeBigUInt64LE(64n, 0x20); bytes.writeUInt16LE(56, 0x36); bytes.writeUInt16LE(aligns.length, 0x38);
+      aligns.forEach(([type, align], i) => { bytes.writeUInt32LE(type, 64 + 56 * i); bytes.writeBigUInt64LE(BigInt(align), 64 + 56 * i + 0x30); });
+      const path = resolve(dir, `${aligns.length}.so`); writeFileSync(path, bytes); return path;
+    };
+    expect(loadAlignment(elf([[1, 0x4000], [1, 0x4000], [6, 8]]))).toBe(16384); // PT_PHDR's alignment is not a LOAD's
+    expect(loadAlignment(elf([[1, 0x4000], [1, 0x1000], [2, 8], [1, 0x4000]]))).toBe(4096);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// The APK's Gradle step: `gradlew` where a POSIX shell runs it, the wrapper jar under the JDK on Windows, and a Gradle
+// that could not start said so rather than ending the build silently.
+test('the Android build starts Gradle on every host, and says when it could not', async () => {
+  const { gradleWrapper, jvmOptions, runGradle } = await import('./agent-android.mjs');
+  const reader = resolve(import.meta.dir, '../host/android');
+  for (const platform of ['darwin', 'linux']) expect(gradleWrapper(platform, {})).toEqual([resolve(reader, 'gradlew')]);
+  const jar = ['-Xmx64m', '-Xms64m', '-Dorg.gradle.appname=gradlew', '-jar', resolve(reader, 'gradle/wrapper/gradle-wrapper.jar')];
+  expect(gradleWrapper('win32', { JAVA_HOME: '/jdk' })).toEqual([resolve('/jdk', 'bin', 'java.exe'), ...jar]);
+  expect(gradleWrapper('win32', { JAVA_HOME: '"/jdk"' })[0]).toBe(resolve('/jdk', 'bin', 'java.exe'));
+  expect(gradleWrapper('win32', { JAVA_HOME: '""' })[0]).toBe('java.exe');
+  expect(gradleWrapper('win32', {})).toEqual(['java.exe', ...jar]);
+  expect(existsSync(jar.at(-1))).toBe(true);
+  // JAVA_OPTS, then GRADLE_OPTS, between the heap flags and the jar: a proxy for the distribution's download, a quoted
+  // value with a space, a Windows path's backslashes and an apostrophe, which quotes nothing on Windows.
+  const opts = { JAVA_HOME: '/jdk', JAVA_OPTS: '-Xmx2g  "-Djavax.net.ssl.trustStore=C:\\Program Files\\certs\\store" -Dtrust=C:\\Users\\O\'Brien\\certs\\corp.jks',
+    GRADLE_OPTS: '-Dhttps.proxyHost=proxy.example\t-Dhttps.proxyPort=8080 "-Dhttp.nonProxyHosts=localhost|*.lan" it\'s two\'s' };
+  expect(gradleWrapper('win32', opts)).toEqual([resolve('/jdk', 'bin', 'java.exe'), '-Xmx64m', '-Xms64m', '-Xmx2g',
+    '-Djavax.net.ssl.trustStore=C:\\Program Files\\certs\\store', "-Dtrust=C:\\Users\\O'Brien\\certs\\corp.jks",
+    '-Dhttps.proxyHost=proxy.example', '-Dhttps.proxyPort=8080', '-Dhttp.nonProxyHosts=localhost|*.lan', "it's", "two's", ...jar.slice(2)]);
+  // The C runtime's backslash and quote rules: `\"` is a literal quote, `\\"` a backslash and a quote that quotes, and
+  // `""` inside quotes one quote.
+  expect(jvmOptions('-Da=\\"x\\" "-Db=C:\\dir\\\\" -Dc=a\\\\\\"b "-Dd=say ""hi"""')).toEqual(['-Da="x"', '-Db=C:\\dir\\', '-Dc=a\\"b', '-Dd=say "hi"']);
+  expect(jvmOptions(undefined)).toEqual([]);
+  // A malformed value is named, never printed: it can hold a password.
+  const leaky = { GRADLE_OPTS: '-Dhttps.proxyPassword=hunter2 "-Xmx2g' };
+  expect(() => gradleWrapper('win32', leaky)).toThrow('GRADLE_OPTS has an unmatched " at character 31');
+  try { gradleWrapper('win32', leaky); } catch (e) { expect(e.message).not.toContain('hunter2'); }
+  const missing = resolve(tmpdir(), 'exact-no-such-jdk');
+  const said = [], error = console.error;
+  console.error = (line) => said.push(line);
+  try { expect(runGradle(['--version'], { env: { JAVA_HOME: missing, JAVA_OPTS: '-Dhttps.proxyPassword=hunter2' } }, 'win32')).toBe(false); }
+  finally { console.error = error; }
+  expect(said.join('\n')).not.toContain('hunter2');
+  expect(said).toEqual([expect.stringContaining(`could not start Gradle (${resolve(missing, 'bin', 'java.exe')}): `)]);
+});
+
+// The Windows launch gives Java what the POSIX gradlew gives it, in the same order, under a stand-in java that prints
+// its arguments. Double quotes only, where xargs and the Windows rules agree.
+test.skipIf(process.platform === 'win32')("the Windows Gradle launch passes the JVM options as gradlew does", async () => {
+  const { gradleWrapper } = await import('./agent-android.mjs');
+  const jdk = mkdtempSync(resolve(tmpdir(), 'exact-jdk-'));
+  try {
+    mkdirSync(resolve(jdk, 'bin'));
+    writeFileSync(resolve(jdk, 'bin/java'), '#!/bin/sh\nfor a; do printf "%s\\n" "$a"; done\n', { mode: 0o755 });
+    const env = { PATH: process.env.PATH, JAVA_HOME: jdk, JAVA_OPTS: '-Xmx2g "-Dtrust=/certs/my store"',
+      GRADLE_OPTS: '-Dhttps.proxyHost=proxy.example -Dhttps.proxyPort=8080 "-Dhttp.nonProxyHosts=localhost|*.lan"' };
+    const reader = resolve(import.meta.dir, '../host/android');
+    const posix = spawnSync(resolve(reader, 'gradlew'), [':app:assembleRelease', '-PappDir=/my apps/a b'], { cwd: reader, env, encoding: 'utf8' });
+    expect(posix.status).toBe(0);
+    const given = posix.stdout.trimEnd().split('\n');
+    const [, ...windows] = gradleWrapper('win32', env);
+    const jar = (args) => args.map((a) => a.endsWith('gradle-wrapper.jar') ? 'gradle-wrapper.jar' : a);
+    expect(jar(given)).toEqual(jar([...windows, ':app:assembleRelease', '-PappDir=/my apps/a b']));
+  } finally { rmSync(jdk, { recursive: true, force: true }); }
+});
+
+// What the APK build reads after packaging (LLP 1159.002 D2): AGP strips the library, and what it loads stays.
+test('an APK whose library loads other bytes than the staged one is refused', async () => {
+  const { loadedImage, keptLibrary } = await import('./agent-android.mjs');
+  // Two PT_LOADs (the first holds the ELF header, as a real one does) and a PT_NOTE; `tail` stands for what
+  // stripping removes and `shoff` for the header field it rewrites.
+  const elf = (code, { tail = 0, shoff = 0n } = {}) => {
+    const head = Buffer.alloc(64 + 56 * 3), text = Buffer.from(code);
+    head.writeBigUInt64LE(64n, 0x20); head.writeBigUInt64LE(shoff, 0x28); head.writeUInt16LE(56, 0x36); head.writeUInt16LE(3, 0x38);
+    const load = (i, offset, length) => { head.writeUInt32LE(1, 64 + 56 * i); head.writeBigUInt64LE(BigInt(offset), 64 + 56 * i + 0x08); head.writeBigUInt64LE(BigInt(length), 64 + 56 * i + 0x20); };
+    load(0, 0, head.length); load(1, head.length, text.length); head.writeUInt32LE(4, 64 + 56 * 2);
+    return Buffer.concat([head, text, Buffer.alloc(tail, 7)]);
+  };
+  const staged = elf('one build');
+  expect(loadedImage(staged)).toMatch(/^[0-9a-f]{64}$/);
+  expect(keptLibrary(staged, elf('one build', { shoff: 4096n }), ['app', 'canvas'])).toBe(null);
+  expect(keptLibrary(elf('one build', { tail: 4096 }), staged, ['app', 'canvas'])).toBe(null);
+  const kept = keptLibrary(staged, elf('another one'), ['app', 'canvas']);
+  expect(kept).toBe(`the APK holds a libexactcanvas.so that is not the one this build made (${loadedImage(elf('another one')).slice(0, 12)} in the APK, ${loadedImage(staged).slice(0, 12)} staged, by what each loads). Gradle kept an earlier build's: delete app and canvas and build again`);
+  expect(keptLibrary(staged, null, ['app', 'canvas'])).toBe("the APK holds no libexactcanvas.so. Gradle kept an earlier build's: delete app and canvas and build again");
+});
+
+test('a file is read out of a zip archive, stored or deflated, without unzip', async () => {
+  const { zipEntry } = await import('./agent-android.mjs');
+  const { deflateRawSync } = await import('node:zlib');
+  // Two entries: a stored one, then a deflated one behind a local extra field.
+  const files = [['assets/a.txt', Buffer.from('stored'), 0, 0], ['lib/arm64-v8a/libexactcanvas.so', Buffer.from('library '.repeat(40)), 8, 4]];
+  const locals = [], centrals = [];
+  let offset = 0;
+  for (const [name, bytes, method, extra] of files) {
+    const data = method ? deflateRawSync(bytes) : bytes, local = Buffer.alloc(30 + name.length + extra), central = Buffer.alloc(46 + name.length);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(name.length, 26); local.writeUInt16LE(extra, 28); local.write(name, 30);
+    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(method, 10); central.writeUInt32LE(data.length, 20); central.writeUInt32LE(bytes.length, 24);
+    central.writeUInt16LE(name.length, 28); central.writeUInt32LE(offset, 42); central.write(name, 46);
+    locals.push(local, data); centrals.push(central); offset += local.length + data.length;
+  }
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(files.length, 10); end.writeUInt32LE(offset, 16);
+  const zip = Buffer.concat([...locals, ...centrals, end]);
+  expect(zipEntry(zip, 'assets/a.txt')?.toString()).toBe('stored');
+  expect(zipEntry(zip, 'lib/arm64-v8a/libexactcanvas.so')?.toString()).toBe('library '.repeat(40));
+  expect(zipEntry(zip, 'lib/arm64-v8a/other.so')).toBe(null);
+  expect(zipEntry(Buffer.from('not a zip archive at all'), 'a')).toBe(null);
+});
+
+// An app's directory pins no toolchain, so the Android build asks rustup about the pinned one by name.
+test.skipIf(process.platform === 'win32')('the Android build checks the pinned toolchain for its Rust target', () => {
+  const bin = mkdtempSync(resolve(tmpdir(), 'exact-rustup-'));
+  try {
+    // A rustup whose default toolchain lacks the target and whose pinned one has it.
+    writeFileSync(resolve(bin, 'rustup'), `#!/bin/sh\necho "$*" >> '${bin}/calls'\ncase "$*" in *"--toolchain ${PINNED_RUST}"*) echo aarch64-linux-android ;; *) echo aarch64-apple-darwin ;; esac\n`, { mode: 0o755 });
+    const build = () => spawnSync(process.execPath, ['scripts/agent-android.mjs', 'build', 'no-such-app', '--apk'], { encoding: 'utf8', env: { ...process.env, PATH: bin + delimiter + process.env.PATH } });
+    expect(build().stderr).not.toContain('has no aarch64-linux-android target');
+    expect(readFileSync(resolve(bin, 'calls'), 'utf8')).toContain(`target list --installed --toolchain ${PINNED_RUST}`);
+    writeFileSync(resolve(bin, 'rustup'), '#!/bin/sh\necho aarch64-apple-darwin\n', { mode: 0o755 });
+    const missing = build();
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain(`the pinned toolchain ${PINNED_RUST} has no aarch64-linux-android target: rustup target add aarch64-linux-android --toolchain ${PINNED_RUST}`);
+  } finally { rmSync(bin, { recursive: true, force: true }); }
+});
+
+// App farm round 2: a drive against a live backend opts into the machine's clock, read once at launch; the host is
+// told those milliseconds, so `state.time.epochAtZero` is the launch instant and `clock +N` moves the date from it.
+test('--epoch now is the machine clock read once at launch, reported as that instant', () => {
+  const {flags} = parseFlags(['web', '--epoch', 'now', 'state']);
+  expect(flags.epoch).toBe('now');
+  const before = Date.now(), facts = launchFacts(flags), after = Date.now();
+  expect(facts.epoch).toBeGreaterThanOrEqual(before);
+  expect(facts.epoch).toBeLessThanOrEqual(after);
+  expect(launchEnvironment(facts).EXACT_AGENT_EPOCH).toBe(String(facts.epoch));
+  // A relaunch from the environment the driver hands a host keeps the instant it read, not a later one.
+  expect(launchFacts({env:launchEnvironment(facts)}).epoch).toBe(facts.epoch);
+  const fromEnv = launchFacts({env:{EXACT_AGENT_EPOCH:'now'}}).epoch;
+  expect(Math.abs(fromEnv - Date.now())).toBeLessThan(1000);
+  const time = timeReporter(new URLSearchParams({agent:'1', ...facts}), new Proxy({}, {get() { throw new Error('agent read the platform'); }}));
+  expect(time(0)).toEqual([facts.epoch, 0]);
+  expect(time(60000)).toEqual([facts.epoch, 0]);
+});
+
+test('the pinned headless shell by default, the full build for a need, and CHROME over both, with spaces in a path', () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact browser paths-'));
+  try {
+    const full = resolve(dir, 'ms-playwright/chromium-1248/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
+    const shell = resolve(dir, 'ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-mac-arm64/chrome-headless-shell');
+    const at = (environment, needs) => chromium({ needs, environment, platform: 'darwin', arch: 'arm64', full });
+    expect(at({}).unavailable).toMatch(/headless shell is missing .*install chromium-headless-shell/);
+    for (const path of [full, shell]) { mkdirSync(dirname(path), {recursive:true}); writeFileSync(path, ''); chmodSync(path, 0o755); }
+    expect(at({})).toEqual({ executable: shell, unavailable: null });
+    expect(at({CHROME: ''})).toEqual(at({}));
+    expect(at({CHROME: ''}, ['gpu'])).toEqual(at({}, ['gpu']));
+    expect(at({}, ['gpu'])).toEqual({ executable: full, unavailable: null });
+    expect(at({CHROME: shell}, ['gpu']).executable).toBe(shell);
+    expect(at({CHROME: resolve(dir, 'missing')}).unavailable).toBeTruthy();
+    expect(() => at({}, ['webgl'])).toThrow(/unknown need webgl/);
+    expect(chromiumBuilds('C:\\pw\\chromium-1248\\chrome-win64\\chrome.exe', 'win32', 'x64').shell)
+      .toBe('C:\\pw\\chromium_headless_shell-1248\\chrome-headless-shell-win64\\chrome-headless-shell.exe');
+    expect(chromiumBuilds('/pw/chromium-1248/chrome-linux/chrome', 'linux', 'riscv64').shell).toBe(null);
+  } finally { rmSync(dir, {recursive:true, force:true}); }
+});
+// App farm wave 1 (21 builds): a builder on a shared machine keeps every listener in its assigned range.
+test('a web drive takes its port from --port, else EXACT_PORT, and refuses anything but a port', () => {
+  expect(parseFlags(['web', '--port', '50821', 'tree']).flags.port).toBe('50821');
+  expect(webPort('50821', {EXACT_PORT: '50822'})).toBe(50821);
+  expect(webPort(undefined, {EXACT_PORT: '50822'})).toBe(50822);
+  expect(webPort(undefined, {})).toBe(null);
+  expect(() => webPort('99999', {})).toThrow('--port 99999: a port number');
+  expect(() => webPort(undefined, {EXACT_PORT: 'x'})).toThrow('EXACT_PORT x: a port number');
+  expect(parseFlags(['web', '--storage', 'proof', '--keep-storage', 'tree']).flags.keepStorage).toBe(true);
+  expect(parseFlags(['web', '--storage', 'proof', '--reset-storage', 'tree']).flags.resetStorage).toBe(true);
+  expect(() => parseFlags(['web', '--keep-storage'])).toThrow('need --storage');
+  expect(() => parseFlags(['web', '--storage', 'proof', '--keep-storage', '--reset-storage'])).toThrow('mutually exclusive');
+});
+
+// LLP 1133.007 §7: only the drive's own flags let a program run.
+test('an inherited EXACT_AGENT_PROCESS opens no process gate', () => {
+  process.env.EXACT_AGENT_PROCESS = 'path:sh=real';
+  process.env.EXACT_AGENT_HOME = '/tmp/inherited';
+  parseFlags(['macos', 'tree']);
+  expect(process.env.EXACT_AGENT_PROCESS).toBeUndefined();
+  expect(process.env.EXACT_AGENT_HOME).toBeUndefined();
+  parseFlags(['macos', '--process', 'path:sh=real', 'tree']);
+  expect(process.env.EXACT_AGENT_PROCESS).toBe('path:sh=real');
+  delete process.env.EXACT_AGENT_PROCESS;
+});
+
+// App farm 082: Chrome's fatal line came before a native stack the tail kept instead.
+test("a Chrome that dies at launch is reported by its first fatal line, before the stack's tail", () => {
+  const log = launchLog();
+  log.add('[1:1:1011/000000.000:FATAL:process_singleton_posix.cc(313)] Socket path too long: /long/.org.chromium.Chromium.x/SingletonSocket');
+  for (let i = 0; i < 20; i++) log.add(`  r${i}: 0000000000000006`);
+  const message = launchFailure(new Error('the DevTools pipe closed'), log, {alive: false, chrome: '/c', env: {TMPDIR: '/long'}}).message;
+  expect(message).toContain('FATAL:process_singleton_posix.cc(313)] Socket path too long');
+  expect(message).toContain('r19: 0000000000000006');
+  expect(message).toContain('give the drive a shorter TMPDIR');
+  expect(launchFailure(new Error('closed'), launchLog(), {alive: false, chrome: '/c'}).message).toContain('(it printed nothing)\nSet CHROME');
+});
+
+// App farm wave 1 (four builds): `test web` against no `snapback4 dev` failed as data mismatches. The loopback origins
+// app.ts fetches are asked first; a Snapback app's run is refused naming the origin, any other app's is told.
+test.skipIf(!hasSnapback)('a web test run asks the backend its app fetches first', async () => {
+  const { backendPreflight, loopbackOrigins, fetchOrigins } = await import('./agent-test.mjs');
+  const { createServer } = await import('node:net');
+  const { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { resolve } = await import('node:path');
+  const dist = mkdtempSync(resolve(tmpdir(), 'exact-preflight-')), server = createServer().listen(0, '127.0.0.1');
+  try {
+    await new Promise((ok) => server.once('listening', ok));
+    const up = `http://127.0.0.1:${server.address().port}`, down = 'http://127.0.0.1:1';
+    mkdirSync(resolve(dist, '.gen'));
+    const grants = (...lines) => writeFileSync(resolve(dist, '.gen/admission-data.js'), `export const tsGrantSet=createGrantSet(${JSON.stringify({ entries: lines.map((l, i) => [i, l, [], null]) })});`);
+    grants(`net.fetch ${up}`, `net.fetch ${down}/api`, 'net.fetch https://example.com', 'sqlite.open app:/data');
+    expect(loopbackOrigins(dist)).toEqual([up, down]);
+    expect(fetchOrigins(dist)).toEqual([up, down, 'https://example.com']);
+    const snapback = { dir: dist, manifest: { typescript: { sources: { snapback4: '../../exact2/snapback4/ts' } } } }, said = [];
+    const { deviceHash } = await import('../snapback4/web/device-build.mjs');
+    const wasm = stampedWasm();
+    mkdirSync(resolve(dist, 'assets'));
+    writeFileSync(resolve(dist, 'assets/snapback4.wasm'), wasm);
+    writeFileSync(resolve(dist, 'assets/snapback4.wasm.json'), JSON.stringify({engineVersion: engineVersion(), sha256: deviceHash(wasm)}));
+    await expect(backendPreflight(snapback, dist)).rejects.toThrow(`no backend at ${down} (source: built net.fetch grant (rebuild after changing the backend selection)): nothing listens there`);
+    await backendPreflight({ manifest: {} }, dist, (line) => said.push(line));
+    expect(said).toEqual([`note: no backend at ${down} (source: built net.fetch grant): nothing listens there, and app.ts fetches it (a net.fetch grant); a test that loads from it fails`]);
+    grants(`net.fetch ${up}`);
+    await backendPreflight(snapback, dist);
+    expect(loopbackOrigins(resolve(dist, 'none'))).toEqual([]);
+  } finally { server.close(); rmSync(dist, { recursive: true, force: true }); }
+});
+
+test.skipIf(!hasSnapback)('device preflight refuses server skew, stale provenance and empty wasm before a drive', async () => {
+  const { devicePreflight, deviceHash, readDeviceStamp, validateDevice } = await import('../snapback4/web/device-build.mjs');
+  const { createServer } = await import('node:http');
+  const { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { resolve } = await import('node:path');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-device-'));
+  const app = {dir, manifest: {typescript: {sources: {snapback4: '../../exact2/snapback4/ts'}}}};
+  let version = '1.2.4', stamped = false;
+  const server = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(req.url === '/dev/status' ? {storeId: 'dev'} : {device_compatibility: {server_version: version, minimum_version: version, capabilities: stamped ? ['future'] : ['sync-generation-v1']}}));
+  }).listen(0, '127.0.0.1');
+  try {
+    await new Promise(ok => server.once('listening', ok));
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const path = resolve(dir, 'assets/snapback4.wasm'), wasm = stampedWasm();
+    mkdirSync(resolve(dir, 'assets'));
+    writeFileSync(path, Buffer.from([0,97,115,109,1,0,0,0]));
+    await expect(devicePreflight(app, [origin])).rejects.toThrow('snapback4.engine');
+    writeFileSync(path, wasm);
+    writeFileSync(path + '.json', JSON.stringify({engineVersion: engineVersion(), sha256: deviceHash(wasm)}));
+    await expect(devicePreflight(app, [origin + '/'])).rejects.toThrow(/E_DEVICE_VERSION.*server.*1.2.4.*snapback --rebuild/);
+    version = engineVersion();
+    writeFileSync(resolve(dir, 'app.ts'), "const headers = { 'X-Snapback-Device': 'old' };\n");
+    const warnings = [], warn = console.warn;
+    console.warn = message => warnings.push(message);
+    try { await devicePreflight(app, [origin]); } finally { console.warn = warn; }
+    expect(warnings.join('\n')).toMatch(/obsolete x-snapback-device shim in app.ts.*device-to-server leg/);
+    version = 'x';
+    await expect(devicePreflight(app, [origin])).rejects.toThrow('invalid server device_compatibility');
+    version = '1.2.2'; // compatible skew above floor is allowed
+    await devicePreflight(app, [origin]);
+    stamped = true;
+    await expect(devicePreflight(app, [origin])).rejects.toThrow('lacks future');
+    writeFileSync(path + '.json', JSON.stringify({engineVersion: version, sha256: 'wrong'}));
+    expect(readDeviceStamp(path).version).toBe(engineVersion()); // sidecar is diagnostic only
+    writeFileSync(path, stampedWasm({format: 1, version: '4294967296.0.0', capabilities: ['sync-generation-v1']}));
+    expect(() => readDeviceStamp(path)).toThrow('invalid snapback4.engine identity');
+    writeFileSync(path, stampedWasm(null));
+    expect(() => readDeviceStamp(path)).toThrow('invalid snapback4.engine identity');
+    for (const payload of [
+      Buffer.from('{"format":0,"format":1,"version":"1.2.3","capabilities":[]}'),
+      Buffer.from('{"format":1.0,"version":"1.2.3","capabilities":[]}'),
+      Buffer.concat([Buffer.from([0xef,0xbb,0xbf]), Buffer.from('{"format":1,"version":"1.2.3","capabilities":[]}')]),
+      Buffer.from(JSON.stringify({format: 1, version: '1.2.3', capabilities: [String.fromCharCode(0xd800)]})),
+      Buffer.concat([Buffer.from('{"format":1,"version":"1.2.3","capabilities":["'), Buffer.from([0xff]), Buffer.from('"]}')]),
+    ]) {
+      writeFileSync(path, stampedWasm(payload));
+      expect(() => readDeviceStamp(path)).toThrow('E_DEVICE_VERSION');
+    }
+    const duplicate = Buffer.concat([wasm, wasm.subarray(8)]);
+    writeFileSync(path, duplicate);
+    expect(() => readDeviceStamp(path)).toThrow('exactly one');
+    expect(() => validateDevice(Buffer.alloc(0), 'wasm-opt output')).toThrow('empty or invalid wasm');
+  } finally { server.close(); rmSync(dir, {recursive: true, force: true}); }
+});
+
+test('a store named .locks cannot remove another profile ownership lock', async () => {
+  const { exclusiveWebStore, driveStore } = await import('./agent-launch.mjs');
+  const { resolveApp } = await import('./app.mjs');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { resolve } = await import('node:path');
+  const cache = mkdtempSync(resolve(tmpdir(), 'exact-profile-lock-'));
+  const options = {app: 'caltrain', browser: 'chrome', storage: 'proof', env: {XDG_CACHE_HOME: cache}};
+  let owner, named, competitor;
+  try {
+    owner = await exclusiveWebStore(options, async () => ({close: async () => {}}));
+    named = await exclusiveWebStore({...options, storage: '.locks'}, async () => {
+      rmSync(driveStore(resolveApp(options.app), '.locks', options.env).profile, {recursive: true, force: true});
+      return {close: async () => {}};
+    });
+    let launched = false;
+    const attempt = exclusiveWebStore(options, async () => { launched = true; return {close: async () => {}}; });
+    attempt.then(carrier => { competitor = carrier; }, () => {});
+    await expect(attempt).rejects.toThrow('profile lock failed');
+    expect(launched).toBe(false);
+  } finally {
+    await competitor?.close(); await named?.close(); await owner?.close(); rmSync(cache, {recursive: true, force: true});
+  }
+});
+
+test.skipIf(!hasSnapback)('Firefox and WebKit refuse missing and skewed devices before launching their carrier', async () => {
+  const { open } = await import('./agent.mjs');
+  const { createApp, wireSnapback } = await import('../game/new.mjs');
+  const { deviceHash } = await import('../snapback4/web/device-build.mjs');
+  const { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { resolve } = await import('node:path');
+  const parent = mkdtempSync(resolve(tmpdir(), 'exact-carrier-preflight-'));
+  const dir = resolve(parent, 'app'), dist = resolve(parent, 'dist'), before = process.env.EXACT_APP_DIR;
+  const server = Bun.serve({hostname: '127.0.0.1', port: 0, fetch: request => Response.json(new URL(request.url).pathname === '/dev/status' ? {storeId: 'dev'} : {device_compatibility: {server_version: '1.2.4', minimum_version: '1.2.4', capabilities: []}})});
+  try {
+    createApp(dir); wireSnapback(dir, {build: false, port: server.port});
+    process.env.EXACT_APP_DIR = dir;
+    mkdirSync(resolve(dist, '.gen'), {recursive: true});
+    writeFileSync(resolve(dist, '.gen/admission-data.js'), `export const tsGrantSet=createGrantSet(${JSON.stringify({entries: [[0, `net.fetch http://127.0.0.1:${server.port}`, [], null]]})});`);
+    for (const browser of ['firefox', 'webkit']) await expect(open({host: 'web', browser, webDist: dist})).rejects.toThrow('device is missing');
+    const path = resolve(dir, 'assets/snapback4.wasm'), wasm = stampedWasm();
+    mkdirSync(resolve(dir, 'assets'), {recursive: true}); writeFileSync(path, wasm);
+    writeFileSync(path + '.json', JSON.stringify({engineVersion: '0.0.1', sha256: deviceHash(wasm)}));
+    for (const browser of ['firefox', 'webkit']) await expect(open({host: 'web', browser, webDist: dist})).rejects.toThrow(/E_DEVICE_VERSION.*server/);
+  } finally {
+    if (before === undefined) delete process.env.EXACT_APP_DIR; else process.env.EXACT_APP_DIR = before;
+    server.stop(true); rmSync(parent, {recursive: true, force: true});
+  }
+});
+
+// `fresh` (the author's ruling of 2026-10-12, via the sb4 app farm): before a test, each snapback4 dev server the app
+// fetches is emptied through `POST /dev/reset`, seeded from the line's file; a server without the door (404, as 0.4.22
+// answers) refuses the test, saying what to do. Stub servers stand in for snapback4 dev, old and new.
+test('fresh empties each snapback4 dev server through its reset door, and refuses one without it', async () => {
+  const { resetBackends, freshRows } = await import('./agent-test.mjs');
+  const { createServer } = await import('node:http');
+  const { mkdtempSync, rmSync, symlinkSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { resolve } = await import('node:path');
+  const posted = [];
+  const serve = (handler) => new Promise((ok) => { const server = createServer(handler).listen(0, '127.0.0.1', () => ok(server)); });
+  const json = (res, status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
+  let generation = 1;
+  const door = await serve((req, res) => {
+    if (req.url === '/dev/status') return json(res, 200, { storeId: 'a1', generation, personas: ['alice'] });
+    if (req.url !== '/dev/reset' || req.method !== 'POST') return json(res, 404, {});
+    let body = ''; req.on('data', (c) => { body += c; }).on('end', () => {
+      const rows = body ? JSON.parse(body) : [];
+      posted.push(rows);
+      json(res, 200, { reset: true, seeded: rows.length, generation: ++generation });
+    });
+  });
+  const old = await serve((req, res) => req.url === '/dev/status' ? json(res, 200, { storeId: 'b2' })
+    : json(res, 404, { denied: { code: 'E_OP', message: 'no route /dev/reset; operations are POST /q/<op> and POST /m/<op>' } }));
+  const other = await serve((req, res) => json(res, 404, {}));
+  const shut = await serve((req, res) => json(res, 403, { denied: { code: 'E_AUTH', message: 'development doors are closed; use serve staging with real users (guide staging), or explicitly opt into dev --unsafe-dev-doors for local fixtures' } }));
+  const at = (server) => `http://127.0.0.1:${server.address().port}`;
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-fresh-'));
+  try {
+    // An origin that is no snapback4 dev server is left alone; the one that is, emptied, then seeded.
+    expect(await resetBackends([at(other), at(door)])).toEqual([`${at(door)} reset to generation 2`]);
+    writeFileSync(resolve(dir, 'seed.json'), JSON.stringify([{ table: 'owners', row: { id: 'o1', person: 'dev:alice' } }]));
+    const rows = freshRows(resolve(dir, 'app.test.contract'), 'seed.json');
+    expect(await resetBackends([at(door)], rows)).toEqual([`${at(door)} reset to generation 3, 1 row seeded`]);
+    expect(posted).toEqual([[], rows]);
+    expect(freshRows('x.test.contract', null)).toBe(null);
+    writeFileSync(resolve(dir, 'bad.json'), '{"table":"owners"}');
+    expect(() => freshRows(resolve(dir, 'a.test.contract'), 'bad.json')).toThrow(/bad\.json is not a list of \{"table": "…", "row": \{…\}\}/);
+    expect(() => freshRows(resolve(dir, 'a.test.contract'), 'none.json')).toThrow(/none\.json: no such file/);
+    // A snapback4 older than the door, nothing to reset, and nothing listening each refuse with what to do.
+    await expect(resetBackends([at(old)])).rejects.toThrow(/has no reset door \(POST \/dev\/reset answered 404: .*E_OP.*older than the snapback4 that adds it/);
+    await expect(resetBackends([at(other)])).rejects.toThrow(`fresh: no snapback4 dev server at ${at(other)}`);
+    // A password-only app's dev (0.4.33) keeps its doors closed unless started with --unsafe-dev-doors.
+    await expect(resetBackends([at(shut)])).rejects.toThrow(/keeps its development doors closed .*snapback4 dev --unsafe-dev-doors --port \d+/);
+    await expect(resetBackends([])).rejects.toThrow(/net\.fetch grants: none/);
+    await expect(resetBackends(['http://127.0.0.1:1'])).rejects.toThrow(/nothing answered at http:\/\/127\.0\.0\.1:1 .*snapback4 dev --port 1/);
+  } finally { for (const s of [door, old, other, shut]) s.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// A mutation's refused reply is named with why, from either runner's line (sb4 farm wave 6, E3); a resource's is not.
+test("a mutation whose reply was refused is named with the field its shape lacks", async () => {
+  const { refusedReplies } = await import('./agent-test.mjs');
+  const why = '`post` answered outside its shape: field `seq` is not in the shape';
+  expect([...refusedReplies([
+    `t=12 refused reply posted; wall 3 ms: ${why}`,
+    `t=12 request 5 (posted) failed and is no longer pending: it ends unsent: ${why}`, // the web runtime
+    'request 7 (saved) failed and is no longer pending: it is not retried: `save` answered outside its shape: field `id` is missing', // the runner
+    'request 8 (board) failed and is no longer pending: it keeps its last value: E_OFFLINE', // a resource: `state.failed` says it
+    { not: 'a line' },
+  ])]).toEqual([['posted', why], ['saved', '`save` answered outside its shape: field `id` is missing']]);
+  expect(refusedReplies(undefined).size).toBe(0);
+});
+
+// A named port a page just let go of is asked again for a moment; one held for good is refused.
+test('a named port still held is asked again, then refused', async () => {
+  const { listenOn } = await import('./agent-launch.mjs');
+  const { createServer } = await import('node:http');
+  const holder = createServer(), next = createServer();
+  const port = await listenOn(holder, 0, '127.0.0.1', 0, false, {});
+  try {
+    const started = Date.now();
+    setTimeout(() => holder.close(), 300);
+    expect(await listenOn(next, port)).toBe(port);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+    const third = createServer();
+    await expect(listenOn(third, port, '127.0.0.1', 300)).rejects.toMatchObject({ code: 'EADDRINUSE' });
+    // A port the OS handed out is in its ephemeral range, which a named port's refusal names where it can read it.
+    const said = await listenOn(createServer(), port, '127.0.0.1', 0, true).catch((e) => e.message);
+    expect(said).toContain(`port ${port} (--port or EXACT_PORT) is in use`);
+    if (process.platform === 'linux') expect(said).toContain("in this machine's ephemeral range");
+  } finally { holder.close(); next.close(); }
+});
+
+
+test('temporary test pages ignore a stale storage port while explicit ports remain authoritative', async () => {
+  const { drivePagePort, listenOn } = await import('./agent-launch.mjs');
+  const { createServer } = await import('node:net');
+  const stale = createServer(), page = createServer();
+  try {
+    await listenOn(stale, 0);
+    const kept = {port: stale.address().port};
+    expect(drivePagePort(null, kept, true)).toBe(0);
+    await listenOn(page, drivePagePort(null, kept, true));
+    expect(page.address().port).not.toBe(kept.port);
+    expect(drivePagePort(50821, kept, true)).toBe(50821);
+    expect(drivePagePort(null, kept, false)).toBe(kept.port);
+  } finally {
+    await Promise.all([stale, page].map(server => new Promise(done => server.close(done))));
+  }
+});
+
+
+test('automatic web listeners stay in PORT_LO/PORT_HI and refuse exhaustion', async () => {
+  const {createServer} = await import('node:http');
+  const {listenOn, webPortRange, drivePagePort} = await import('./agent-launch.mjs');
+  const holder = createServer(), page = createServer(), exhausted = createServer();
+  const port = await listenOn(holder, 0, '127.0.0.1', 0, false, {});
+  const env = {PORT_LO: String(port), PORT_HI: String(port)};
+  try {
+    expect(webPortRange(env)).toEqual([port, port]);
+    expect(drivePagePort(null, {port: port - 1}, false, env)).toBe(0);
+    expect(drivePagePort(port - 1, null, true, env)).toBe(port - 1);
+    await expect(listenOn(exhausted, 0, '127.0.0.1', 0, false, env)).rejects.toThrow(/PORT_LO\/PORT_HI.*all in use/);
+    await new Promise(ok => holder.close(ok));
+    expect(await listenOn(page, 0, '127.0.0.1', 0, false, env)).toBe(port);
+    expect(() => webPortRange({PORT_LO: '2'})).toThrow('inclusive port range');
+    expect(() => webPortRange({PORT_LO: '4', PORT_HI: '3'})).toThrow('inclusive port range');
+    expect(() => webPortRange({PORT_LO: '1', PORT_HI: '65536'})).toThrow('inclusive port range');
+  } finally {
+    for (const server of [holder, page, exhausted]) if (server.listening) await new Promise(ok => server.close(ok));
+  }
+});
+
+test('backend fetch prefixes follow the built origin and refuse ambiguous grants', async () => {
+  const {backendFetchPrefixes} = await import('./agent-test.mjs');
+  const tests = () => [{steps: [{op: 'fail-fetch', prefix: 'backend', line: 1}, {op: 'pass-fetch', prefix: 'backend', line: 2}, {op: 'fail-fetch', prefix: 'https://other.example', line: 3}, {op: 'fail-fetch', prefix: '/api/items?limit=5', line: 4}]}];
+  expect(backendFetchPrefixes(tests(), ['http://127.0.0.1:30125/'])[0].steps.map(s => s.prefix))
+    .toEqual(['http://127.0.0.1:30125', 'http://127.0.0.1:30125', 'https://other.example', 'http://127.0.0.1:30125/api/items?limit=5']);
+  expect(() => backendFetchPrefixes(tests(), [])).toThrow(/exactly one net.fetch origin/);
+  expect(() => backendFetchPrefixes(tests(), ['https://one.example', 'https://two.example'])).toThrow(/literal URL/);
+});
+
+// A `request` path goes where a `/` fault prefix does whenever the selected backend is this machine's.
+test('a selected backend on this machine is a loopback origin or one of its private-network addresses', async () => {
+  const {onThisMachine} = await import('./verify.mjs');
+  const {networkInterfaces} = await import('node:os');
+  const lan = Object.values(networkInterfaces()).flat().find(n => n?.family === 'IPv4' && !n.internal && /^(10|192\.168)\./.test(n.address));
+  expect([onThisMachine('http://127.0.0.1:5138'), onThisMachine('http://localhost:5138'), onThisMachine('http://[::1]:5138')]).toEqual([true, true, true]);
+  expect([onThisMachine('https://discord.com'), onThisMachine('http://10.255.255.254:5138')]).toEqual([false, false]);
+  if (lan) expect(onThisMachine(`http://${lan.address}:5138`)).toBe(true);
+});
+
+test('backend selection changes captured origin and grants while preserving unrelated literals', async () => {
+  const {backendOrigin, injectBackendOrigin, literalBackendOrigin} = await import('../js/bake/src/typescript.mjs');
+  const {parseSync} = await import('rolldown/utils');
+  const code = `// const origin = 'http://comment';
+const label = '☃';
+const origin = 'http://127.0.0.1:4400/';
+export const grants = [\`net.fetch \${origin}\`, 'net.fetch http://127.0.0.1:4400', 'net.fetch https://other.example'].join('\\n');
+const other = 'http://127.0.0.1:4400';`;
+  const next = injectBackendOrigin(code, 'https://backend.example', parseSync);
+  const template=injectBackendOrigin("const origin='http://old'; export const grants=`net.fetch http://old\\nfs.read app:/tmp`;", 'https://backend.example', parseSync);
+  expect(parseSync('app.ts',template).errors).toEqual([]);
+  expect(template).toContain('"net.fetch https://backend.example\\nfs.read app:/tmp"');
+
+  expect(next).toContain('const origin = "https://backend.example"');
+  expect(next).toContain('"net.fetch https://backend.example"');
+  expect(next).toContain('net.fetch https://other.example');
+  expect(next).toContain("const other = 'http://127.0.0.1:4400'");
+  expect(next).toContain("// const origin = 'http://comment'");
+  expect(() => injectBackendOrigin('const origin = compute();', 'http://new', parseSync)).toThrow(/top-level const origin/);
+  for (const init of ["'http://127.0.0.1:4400' as const", "('http://127.0.0.1:4400' satisfies string)", '`http://127.0.0.1:4400` as const']) {
+    const wrapped = `export const origin = ${init}; export const grants = \`net.fetch \${origin}\`;`;
+    expect(literalBackendOrigin(wrapped, parseSync)).toBe('http://127.0.0.1:4400');
+    const moved = injectBackendOrigin(wrapped, 'https://backend.example', parseSync);
+    expect(literalBackendOrigin(moved, parseSync)).toBe('https://backend.example');
+    expect(parseSync('app.ts', moved).errors).toEqual([]);
+  }
+  for (const value of ['file:///tmp/a', 'https://user:pw@backend.example', 'http://backend.example/path', ''])
+    expect(() => backendOrigin('.', {EXACT_BACKEND_ORIGIN: value})).toThrow(/EXACT_BACKEND_ORIGIN/);
+  expect(backendOrigin('.', {EXACT_BACKEND_ORIGIN: 'https://backend.example/'})).toBe('https://backend.example');
+  expect(literalBackendOrigin("const origin = 'https://example.com/app?query#fragment';", parseSync)).toBe('https://example.com');
+});
+
+test('fixture backend selection reads the declared origin through TypeScript syntax', async () => {
+  const { backendOriginSelection } = await import('../js/bake/src/typescript.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'exact-fixture-origin-'));
+  try {
+    writeFileSync(join(dir, 'app.json'), JSON.stringify({ commands: { server: ['bun', 'fixture/server.ts', '--port', '4412'] } }));
+    for (const declaration of ["const origin = 'http://127.0.0.1:4400';", 'export const origin = `http://127.0.0.1:4400` as const;']) {
+      writeFileSync(join(dir, 'app.ts'), `// const origin = 'http://localhost:1';\n${declaration}`);
+      expect(backendOriginSelection(dir, {})).toEqual({ origin: 'http://127.0.0.1:4412', source: 'commands.server --port' });
+    }
+    writeFileSync(join(dir, 'app.ts'), "// const origin = 'http://127.0.0.1:1';\nconst config = { origin: 'http://127.0.0.1:4400' };\n");
+    expect(backendOriginSelection(dir, {})).toBe(null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a grant line beginning with development is kept without the word in a development build and left out of a production one', async () => {
+  const {developmentGrants, injectBackendOrigin, staticFacts} = await import('../js/bake/src/typescript.mjs');
+  const {parseSync} = await import('rolldown/utils');
+  const plain = "const origin = 'http://127.0.0.1:4400';\nexport const grants = `net.fetch ${origin}\\ndevice.microphone purpose.microphone\\n  development device.calls purpose.calls \\r\\ndevelopment net.fetch ${origin}/media`;\nexport const seen = () => grants;";
+  const joined = "export const grants = ['net.fetch https://a.example', 'development\tdevice.hid'].join('\\n');";
+  const keyed = "export const origin = 'http://127.0.0.1:4790';\nexport const grants = { 'http://127.0.0.1:4790': ['net.fetch http://127.0.0.1:4790', 'development device.hid'], 'https://b.example': 'development net.fetch https://b.example' } as const;";
+  const aliased = "const permissions = 'fs.read app:/data\\ndevelopment device.hid';\nexport { permissions as grants };";
+  // As configure runs them: the backend's selection, then the marker.
+  const lines = (code, env, origin = null) => staticFacts(developmentGrants(injectBackendOrigin(code, origin, parseSync, env), parseSync, env), parseSync).grants.split('\n');
+  for (const env of [{}, {EXACT_UPDATE_TRUST: 'development'}]) {
+    expect(lines(plain, env)).toEqual(['net.fetch http://127.0.0.1:4400', 'device.microphone purpose.microphone', '  device.calls purpose.calls \r', 'net.fetch http://127.0.0.1:4400/media']);
+    expect(lines(joined, env)).toEqual(['net.fetch https://a.example', 'device.hid']);
+    expect(lines(keyed, env)).toEqual(['net.fetch http://127.0.0.1:4790', 'device.hid']);
+    expect(lines(aliased, env)).toEqual(['fs.read app:/data', 'device.hid']);
+    // A kept line's origin moves with the backend's selection as any other's, and so does its neighbours'.
+    const selected = "const origin = 'http://127.0.0.1:4400';\nexport const grants = `net.fetch ${origin}/api\\ndevelopment net.fetch ${origin}\\ndevelopment device.hid`;";
+    expect(lines(selected, env, 'https://backend.example')).toEqual(['net.fetch https://backend.example/api', 'net.fetch https://backend.example', 'device.hid']);
+    expect(lines("const origin = 'http://127.0.0.1:4400';\nexport const grants = 'development net.fetch http://127.0.0.1:4400\\nfs.read app:/data';", env, 'https://backend.example')).toEqual(['net.fetch https://backend.example', 'fs.read app:/data']);
+  }
+  const production = {EXACT_UPDATE_TRUST: 'production'};
+  const selectedProduction = () => "const origin = 'http://127.0.0.1:4400';\nexport const grants = `net.fetch ${origin}/api\\ndevelopment net.fetch ${origin}\\ndevelopment device.hid`;";
+  expect(lines(plain, production)).toEqual(['net.fetch http://127.0.0.1:4400', 'device.microphone purpose.microphone']);
+  expect(lines(joined, production)).toEqual(['net.fetch https://a.example']);
+  expect(lines(keyed, production)).toEqual(['net.fetch http://127.0.0.1:4790']);
+  expect(lines(keyed, production, 'https://b.example')).toEqual(['']);
+  expect(lines(selectedProduction(), production, 'https://backend.example')).toEqual(['net.fetch https://backend.example/api']);
+  // Keyed grants are checked as written before the marker is read: a duplicate key is still refused.
+  expect(() => lines("export const origin = 'http://127.0.0.1:4790';\nexport const grants = { 'http://127.0.0.1:4790': 'development device.hid', 'http://127.0.0.1:4790': 'fs.read app:/data' };", production)).toThrow(/duplicate key/);
+  expect(lines(aliased, production)).toEqual(['fs.read app:/data']);
+  // Only the grants binding's value changes, so the module still reads its own, the build's.
+  const rewritten = developmentGrants(plain, parseSync, production);
+  expect(rewritten.slice(0, rewritten.indexOf('export const grants = '))).toBe(plain.slice(0, plain.indexOf('export const grants = ')));
+  expect(rewritten.endsWith(';\nexport const seen = () => grants;')).toBe(true);
+  expect(parseSync('app.ts', rewritten).errors).toEqual([]);
+  // A grant whose own argument is the word, the bake's trailing local-network modifier, and the word inside a line are not the marker.
+  const unmarked = "export const grants = 'secret.keep development\\ndevice.hid\\nnet.fetch local-network development\\nfs.read app:/development';";
+  expect(developmentGrants(unmarked, parseSync, production)).toBe(unmarked);
+});
+
+test('backend selection moves the socket at the origin\'s host in plain grants', async () => {
+  const {injectBackendOrigin, staticFacts} = await import('../js/bake/src/typescript.mjs');
+  const {parseSync} = await import('rolldown/utils');
+  const code = `export const origin = 'http://127.0.0.1:4790';
+export const grants = [\`net.fetch \${origin}\`, 'net.websocket ws://127.0.0.1:4790', 'net.websocket ws://127.0.0.1:9999'].join('\\n');`;
+  const grants = (to) => staticFacts(injectBackendOrigin(code, to, parseSync), parseSync).grants.split('\n');
+  expect(staticFacts(code, parseSync).grants.split('\n')).toEqual(['net.fetch http://127.0.0.1:4790', 'net.websocket ws://127.0.0.1:4790', 'net.websocket ws://127.0.0.1:9999']);
+  expect(grants('http://127.0.0.1:5000')).toEqual(['net.fetch http://127.0.0.1:5000', 'net.websocket ws://127.0.0.1:5000', 'net.websocket ws://127.0.0.1:9999']);
+  expect(grants('https://staging.example')).toEqual(['net.fetch https://staging.example', 'net.websocket wss://staging.example', 'net.websocket ws://127.0.0.1:9999']);
+  expect(() => injectBackendOrigin("const origin = 'http://a.example'; export const grants = `net.fetch ${origin}\\nnet.websocket ws://a.example`;", 'http://b.example', parseSync))
+    .toThrow(/net.websocket line at its host as a string of its own/);
+});
+
+const backendGrants = `export const origin = 'http://127.0.0.1:4790';
+export const grants = {
+  'http://127.0.0.1:4790': ['net.fetch http://127.0.0.1:4790', 'net.websocket ws://127.0.0.1:4790', 'secret.keep fixture-token'],
+  'https://discord.com': ['net.fetch https://discord.com', 'net.websocket wss://gateway.discord.gg', 'secret.keep discord-token'],
+  'https://offline.example': 'secret.keep offline-token'
+};`;
+
+test('keyed grants select an exact origin and become the string native evaluation reads', async () => {
+  const {backendOrigin, injectBackendOrigin, staticFacts} = await import('../js/bake/src/typescript.mjs');
+  const {parseSync} = await import('rolldown/utils');
+  for (const [selection, expected] of [
+    [null, ['net.fetch http://127.0.0.1:4790', 'net.websocket ws://127.0.0.1:4790', 'secret.keep fixture-token']],
+    [backendOrigin('.', {EXACT_BACKEND_ORIGIN: 'https://discord.com/'}), ['net.fetch https://discord.com', 'net.websocket wss://gateway.discord.gg', 'secret.keep discord-token']],
+    ['https://offline.example', ['secret.keep offline-token']],
+  ]) {
+    const code=injectBackendOrigin(backendGrants,selection,parseSync);
+    const init=parseSync('app.ts',code).program.body[1].declaration.declarations[0].init;
+    expect(init.type).toBe('Literal');
+    expect(init.value).toBe(expected.join('\n'));
+    const facts=staticFacts(code,parseSync);
+    expect(facts.grants).toBe(expected.join('\n'));
+    const evaluated=new Function(code.replace(/^export /gm,'')+'\nreturn {origin,grants};')();
+    expect(evaluated.grants).toBe(facts.grants);
+    expect(evaluated.origin).toBe(selection ?? 'http://127.0.0.1:4790');
+  }
+  for (const [code, selection] of [[backendGrants,'https://missing.example'], [backendGrants.replace("origin = 'http://127.0.0.1:4790'", "origin = 'https://missing.example'"),null]]) {
+    expect(() => injectBackendOrigin(code,selection,parseSync)).toThrow('app.ts:2:23: grants: no entry for origin "https://missing.example"; keys: "http://127.0.0.1:4790", "https://discord.com", "https://offline.example"');
+  }
+});
+
+// A phone reaches the fixture on this Mac's LAN address: a development build takes the loopback entry of the same
+// server for it, including a checkout's selected fixture port; production still needs an exact entry.
+test('a development build takes the loopback entry for the same server at a private-network address', async () => {
+  const {injectBackendOrigin, staticFacts, privateNetwork} = await import('../js/bake/src/typescript.mjs');
+  const {parseSync} = await import('rolldown/utils');
+  const paths = backendGrants.replace("'net.fetch http://127.0.0.1:4790', ", "'net.fetch http://127.0.0.1:4790/api/', 'net.fetch http://127.0.0.1:47900', ");
+  for (const env of [{}, {EXACT_UPDATE_TRUST: 'development'}]) {
+    for (const lan of ['http://10.0.0.73:4790', 'http://10.0.0.73:4791', 'http://127.0.0.1:5789', 'http://localhost:5001', 'http://[::1]:5001', 'http://172.20.1.2:4790', 'http://192.168.1.5:4790', 'http://169.254.3.4:4790', 'http://[fd12::1]:4790', 'http://[fe80::1]:4790']) {
+      const host = new URL(lan).host;
+      expect(staticFacts(injectBackendOrigin(paths, lan, parseSync, env), parseSync).grants.split('\n'))
+        .toEqual([`net.fetch http://${host}/api/`, 'net.fetch http://127.0.0.1:47900', `net.websocket ws://${host}`, 'secret.keep fixture-token']);
+    }
+    // Another scheme or a public address needs its own entry.
+    for (const other of ['https://10.0.0.73:4790', 'http://8.8.8.8:4790', 'http://172.32.0.1:4790', 'http://[2001:db8::1]:4790', 'http://lan.example:4790'])
+      expect(() => injectBackendOrigin(backendGrants, other, parseSync, env)).toThrow(`no entry for origin "${new URL(other).origin}"`);
+  }
+  for (const env of [{EXACT_UPDATE_TRUST: 'production'}, {EXACT_UPDATE_TRUST: 'other'}])
+    expect(() => injectBackendOrigin(backendGrants, 'http://10.0.0.73:4790', parseSync, env))
+      .toThrow('app.ts:2:23: grants: no entry for origin "http://10.0.0.73:4790"; keys: "http://127.0.0.1:4790", "https://discord.com", "https://offline.example"');
+  const both = backendGrants.replace("  'https://offline.example'", "  'http://localhost:4790': 'secret.keep other',\n  'https://offline.example'");
+  expect(() => injectBackendOrigin(both, 'http://10.0.0.73:4790', parseSync, {})).toThrow('is the server of more than one loopback key');
+  expect(() => injectBackendOrigin(both, 'http://127.0.0.1:5001', parseSync, {})).toThrow('is the server of more than one loopback key');
+  expect(() => injectBackendOrigin(backendGrants, 'http://127.0.0.1:5001', parseSync, {EXACT_UPDATE_TRUST:'production'})).toThrow('no entry for origin');
+  expect([privateNetwork('http://10.255.0.1'), privateNetwork('http://172.15.0.1'), privateNetwork('http://[fc00::1]'), privateNetwork('http://[::1]')]).toEqual([true, false, true, false]);
+});
+
+test('keyed grants name each origin once, as written canonically, and any spelling of the origin finds it', async () => {
+  const {injectBackendOrigin, staticFacts} = await import('../js/bake/src/typescript.mjs');
+  const {parseSync} = await import('rolldown/utils');
+  const table = (origin, keys) => `export const origin = '${origin}';\nexport const grants = {\n${keys.map(k => `  ${JSON.stringify(k)}: 'secret.keep ${k.length}',`).join('\n')}\n};`;
+  // A key that is not already its origin is refused, with what to write; so is a second spelling of one origin.
+  for (const [key, canonical] of [['https://api.example.com:443', 'https://api.example.com'], ['https://api.example.com/', 'https://api.example.com'],
+    ['https://API.example.com', 'https://api.example.com'], ['http://127.0.0.1:80', 'http://127.0.0.1']]) {
+    for (const keys of [[key], ['https://api.example.com', key]])
+      expect(() => injectBackendOrigin(table('https://api.example.com', keys), null, parseSync))
+        .toThrow(`grants: write the origin key ${JSON.stringify(key)} as ${JSON.stringify(canonical)}`);
+  }
+  // The literal or the selection, in any spelling of the origin, finds its one entry.
+  for (const [literal, selection] of [['https://api.example.com:443', null], ['https://api.example.com', null],
+    ['http://127.0.0.1:4790', 'https://api.example.com'], ['https://API.example.com', null]]) {
+    const code = injectBackendOrigin(table(literal, ['https://api.example.com', 'http://127.0.0.1:4790']), selection, parseSync);
+    expect(staticFacts(code, parseSync).grants).toBe(`secret.keep ${'https://api.example.com'.length}`);
+  }
+});
+
+test('keyed grants refuse every nonliteral form by name and place, even in an unselected entry', async () => {
+  const {injectBackendOrigin} = await import('../js/bake/src/typescript.mjs');
+  const {parseSync} = await import('rolldown/utils');
+  const invalid = [
+    ["'https://discord.com': value", 'Identifier'],
+    ["'https://discord.com': `secret.keep token`", 'TemplateLiteral'],
+    ["['https://discord.com']: 'secret.keep token'", 'computed keys'],
+    ["...other", 'spread entries'],
+    ["'http://127.0.0.1:4790': ''", 'duplicate key'],
+    ["'https://discord.com'() { return ''; }", 'methods'],
+    ["get 'https://discord.com'() { return ''; }", 'accessors'],
+    ["origin: ''", 'string literal origin key'],
+    ["origin", 'string literal origin key'],
+    ["42: ''", 'string literal origin key'],
+    ["'https://discord.com': [value]", 'Identifier'],
+    ["'https://discord.com': [`secret.keep token`]", 'TemplateLiteral'],
+    ["'https://discord.com': [...other]", 'SpreadElement'],
+    ["'https://discord.com': [,]", 'array hole'],
+    ["'https://discord.com': ['a' + 'b']", 'BinaryExpression'],
+    ["'https://discord.com': 'a\\nb'", 'one grant line'],
+    ...['not-an-origin','ws://discord.com','https://discord.com/path','https://user:pw@discord.com','https://discord.com?query','https://discord.com#fragment']
+      .map(key=>[`${JSON.stringify(key)}: ''`, 'http(s) origin']),
+  ];
+  for (const [entry, message] of invalid) for (const selection of [null,'https://discord.com']) {
+    const code=`export const origin = 'http://127.0.0.1:4790';\nexport const grants = { 'http://127.0.0.1:4790': '',\n  ${entry}\n};`;
+    expect(parseSync('app.ts',code).errors).toEqual([]);
+    const attempt=()=>injectBackendOrigin(code,selection,parseSync);
+    expect(attempt).toThrow(/app.ts:3:\d+: grants/);
+    expect(attempt).toThrow(message);
+  }
+});
+
+test('static facts preserve numeric addition and string concatenation, and refuse conditionals', async () => {
+  const {staticFacts} = await import('../js/bake/src/typescript.mjs');
+  const {parseSync} = await import('rolldown/utils');
+  for (const [expression, expected] of [
+    ["'a' + 1 + 2",'a12'], ["1 + 2 + 'a'",'3a'],
+    ['`sum ${1 + 2}`','sum 3'], ["[1 + 2, 'a' + 1 + 2].join('\\n')",'3\na12'],
+    ['`${sum}`','3'], ['([1, 2] as const).join()', '1,2'],
+  ]) {
+    const code=`const sum = 1 + 2; export const grants = ${expression};`;
+    expect(staticFacts(code,parseSync).grants).toBe(expected);
+  }
+  // Grants that fold to a number are refused rather than handed on as one.
+  for (const [expression, value] of [['1', 1], ['1 + 2', 3], ['sum', 3]])
+    expect(() => staticFacts(`const sum = 1 + 2; export const grants = ${expression};`,parseSync)).toThrow(`grants must be a string; it is the number ${value}`);
+  for (const test of ["1 === '1'",'1 + 2 === 3',"1 !== '1'",'1 < 2']) {
+    expect(() => staticFacts(`export const grants = ${test} ? 'a' : 'b';`,parseSync))
+      .toThrow('app.ts:1:23: grants must be a constant the build reads without running the module');
+  }
+});
+
+test('keyed grants type-check in the rewritten capture and leave authored source untouched', async () => {
+  const {configure, check, staticFacts} = await import('../js/bake/src/typescript.mjs');
+  const {parseSync} = await import('rolldown/utils');
+  const {readFileSync, realpathSync} = await import('node:fs');
+  const {fileURLToPath} = await import('node:url');
+  const root=realpathSync(mkdtempSync(resolve(tmpdir(),'exact-keyed-grants-'))), app=resolve(root,'app'), stage=resolve(root,'stage');
+  const libraries=resolve(dirname(fileURLToPath(import.meta.resolve(`@typescript/typescript-${process.platform}-${process.arch}/package.json`))),'lib');
+  const env=process.env.EXACT_BACKEND_ORIGIN;
+  try {
+    delete process.env.EXACT_BACKEND_ORIGIN;
+    mkdirSync(app); mkdirSync(stage); mkdirSync(resolve(app,'.exact'));
+    for (const dir of [app,stage]) writeFileSync(resolve(dir,'app.ts'),backendGrants);
+    writeFileSync(resolve(stage,'__exact_backend_source.json'),JSON.stringify({'app.ts':backendGrants}));
+    writeFileSync(resolve(stage,'__exact_paths.json'),JSON.stringify({app,mounts:[]}));
+    writeFileSync(resolve(stage,'__exact_entry.ts'),"import * as app from './app';\nexport const grants: string = app.grants;\n");
+    for (const token of ['fixture-token','discord-token','offline-token','fixture-token']) {
+      if (token==='discord-token') writeFileSync(resolve(app,'.exact/backend-origin'),'https://discord.com');
+      if (token==='offline-token') process.env.EXACT_BACKEND_ORIGIN='https://offline.example';
+      if (token==='fixture-token') { delete process.env.EXACT_BACKEND_ORIGIN; rmSync(resolve(app,'.exact/backend-origin'),{force:true}); }
+      await configure(stage,false,parseSync);
+      await check(stage,resolve(libraries,'tsc'),libraries);
+      expect(staticFacts(readFileSync(resolve(stage,'app.ts'),'utf8'),parseSync).grants).toContain(`secret.keep ${token}`);
+      expect(readFileSync(resolve(app,'app.ts'),'utf8')).toBe(backendGrants);
+    }
+  } finally {
+    if (env===undefined) delete process.env.EXACT_BACKEND_ORIGIN; else process.env.EXACT_BACKEND_ORIGIN=env;
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
+test('interactive faults resolve backend, warn on impossible prefixes, and reload keeps storage and live faults', async () => {
+  const {faultRequest, reloadWeb, driverCapabilities} = await import('./agent-test.mjs');
+  const warnings=[];
+  expect(faultRequest('fail', ['fetch','backend','times','2'], ['http://127.0.0.1:30100'], s=>warnings.push(s)))
+    .toEqual({op:'prefer',faults:{fail:'http://127.0.0.1:30100',times:2}});
+  expect(faultRequest('pass',['fetch','backend'],['https://cdn.example','http://127.0.0.1:30100'])).toEqual({op:'prefer',faults:{pass:'http://127.0.0.1:30100'}});
+  faultRequest('fail', ['fetch','http://wrong'], ['http://127.0.0.1:30100'], s=>warnings.push(s));
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain('matches no granted origin');
+  expect(() => faultRequest('pass', ['fetch','backend'], [])).toThrow(/exactly one/);
+  const calls=[];
+  const session={host:'web', now:12, logCursor:9, contact:{x:4,y:5},
+    state: async()=>({background:{queued:1,inFlight:0},faults:[]}),
+    clock:async arg=>{calls.push(arg);return {settled:true};}, carrier:{reset:async options=>{calls.push(options);}}};
+  expect(await reloadWeb(session)).toEqual({reloaded:true});
+  expect(calls).toEqual(['data',{keep:true,failFetch:''}]);
+  expect([session.now, session.contact]).toEqual([0, null]);
+  expect(driverCapabilities()).toContain('reload (interactive)');
+  await expect(reloadWeb({host:'ios', keptStore:'default'})).rejects.toThrow('on ios each drive is a new launch, so run a second drive to see a relaunch (it opens on the store `default` this one kept)');
+  await expect(reloadWeb({host:'android'})).rejects.toThrow(/on android each drive is a new launch, so run a second drive to see a relaunch, and an authored test's `reload` relaunches the host$/);
+});
+
+test('authored-test clock advances once per mutation request, not per input reply or resource', async()=>{
+  const {testMutationClock}=await import('./agent-test.mjs');
+  let requests=2;
+  const calls=[], clock=testMutationClock();
+  const session={state:async()=>({mutationRequests:requests}),clock:async value=>{calls.push(value);}};
+  expect(await clock.advance(session)).toBe(2);
+  expect(await clock.advance(session)).toBe(0);
+  requests++;
+  expect(await clock.advance(session)).toBe(1);
+  expect(calls).toEqual(['+2','+1']);
+  clock.reset(); requests=1;
+  expect(await clock.advance(session)).toBe(1);
+});
+
+
+test('mutation requests issued by an automatic clock step receive their own millisecond',async()=>{
+  const {testMutationClock}=await import('./agent-test.mjs');
+  let requests=1,now=0;
+  const clock=testMutationClock();
+  const session={state:async()=>({mutationRequests:requests}),clock:async spec=>{now+=Number(spec.slice(1));if(requests===1)requests++;}};
+  expect(await clock.advance(session)).toBe(2);expect(now).toBe(2);
+  expect(await clock.advance(session)).toBe(0);expect(now).toBe(2);
+});
+
+
+test('web freshness tracks backend selection creation, edits and deletion',async()=>{
+  const {webChanges,webInputDigests}=await import('./agent-launch.mjs');
+  const {mkdtempSync,mkdirSync,writeFileSync,rmSync,utimesSync}=await import('node:fs');
+  const {tmpdir}=await import('node:os');const {join}=await import('node:path');
+  const dir=mkdtempSync(join(tmpdir(),'exact-origin-freshness-'));
+  const app={dir,manifest:{}},dist=join(dir,'dist'),selection=join(dir,'.exact/backend-origin');
+  try {
+    mkdirSync(dist);mkdirSync(join(dir,'.exact'));
+    const bake=()=>writeFileSync(join(dist,'.exact-build.json'),JSON.stringify({target:'js',inputs:webInputDigests(app,true,[]),inputRoots:[]}));
+    bake();expect(webChanges(dist,app).all).toEqual([]);
+    writeFileSync(selection,'http://127.0.0.1:4412');expect(webChanges(dist,app).app).toEqual([selection]);
+    bake();expect(webChanges(dist,app).all).toEqual([]);
+    writeFileSync(selection,'http://127.0.0.1:4413');expect(webChanges(dist,app).app).toEqual([selection]);
+    bake();rmSync(selection);expect(webChanges(dist,app).app).toEqual([selection]);
+    bake();expect(webChanges(dist,app).all).toEqual([]);
+    // A source the build read, deleted since: a change, though nothing is newer than the build.
+    const source=join(dir,'dials.ts');writeFileSync(source,'export {};\n');bake();expect(webChanges(dist,app).all).toEqual([]);
+    rmSync(source);expect(webChanges(dist,app).app).toEqual([source]);
+    // A source edited while the build compiled (after it read its inputs, before its marker): a change.
+    writeFileSync(source,'export {};\n');
+    const inputsAt=Date.now()-10_000;writeFileSync(join(dist,'.exact-build.json'),JSON.stringify({target:'js',inputs:webInputDigests(app,true,[]),inputsAt,inputRoots:[]}));
+    writeFileSync(source,'export const edited = 1;\n');utimesSync(source,new Date(inputsAt+5_000),new Date(inputsAt+5_000));
+    expect(webChanges(dist,app).app).toEqual([source]);
+  } finally {rmSync(dir,{recursive:true,force:true});}
+});
+
+test('widget variants address the gallery without changing viewport flags', () => {
+  const { flags, rest } = parseFlags(['ios', 'widget', 'next-trains', '--family', 'systemMedium', '--mode', 'accented', '--scheme', 'dark', '--size', 'xxxl', '--sim', 's1126-wp6', 'tree', 'screenshot shot.png', 'state']);
+  expect(flags.widget).toEqual({ entry: 'next-trains', family: 'systemMedium', mode: 'accented', scheme: 'dark', size: 'xxxl' });
+  expect(flags.size).toBeUndefined();
+  expect(flags.sim).toBe('s1126-wp6');
+  expect(rest).toEqual(['ios', 'tree', 'screenshot shot.png', 'state']);
+  expect(parseFlags(['macos', '--size', '420x900', 'tree']).flags.size).toEqual([420, 900]);
+  expect(() => parseFlags(['web', 'widget', 'next-trains', 'tree'])).toThrow('ios or macos');
+  expect(() => parseFlags(['ios', 'widget', '--mode', 'dark'])).toThrow('name an entry');
+});
+
+
+test('widget addresses occupy the command word and accept only strict reads or app clock', async () => {
+  const { widgetStep } = await import('./agent-widget.mjs');
+  expect(parseFlags(['--app', 'caltrain', 'ios', 'widget', 'tree', '--props', '{"station":"Given"}', 'tree']).flags.widget).toEqual({entry:'tree', props:'{"station":"Given"}'});
+  expect(parseFlags(['macos', '--open', 'widget', 'tree']).flags.widget).toBeUndefined();
+  for (const line of ['tags', 'logs', 'tap entry', 'screenshot a.png window', 'screenshot a.png compare b.png', 'screenshot a.png over 600 every 50', 'screenshot a.apng']) {
+    expect(() => parseFlags(['ios', 'widget', 'next-trains', line])).toThrow('widget: tree, state');
+  }
+  expect(parseFlags(['ios', 'widget', 'next-trains', '--scale', '2', 'tree']).flags.widget).toEqual({entry:'next-trains', scale:'2'});
+  expect(() => parseFlags(['ios', 'widget', 'next-trains', '--scale', '4', 'tree'])).toThrow('--scale: 1, 2 or 3');
+  for (const size of ['xxxl', '390xNaN', '0x900']) expect(() => parseFlags(['ios', '--size', size, 'tree'])).toThrow('--size:');
+  expect(() => parseFlags(['ios', 'widget', 'next-trains', '--props', '[]', 'tree'])).toThrow('JSON object');
+  const calls = [], session = { clock: async value => {calls.push(value); return {clock:60000};}, op: async request => {calls.push(request); return request;} };
+  expect(await widgetStep(session, {entry:'next-trains'}, 'clock +60000')).toEqual(['clock', {clock:60000}]);
+  await widgetStep(session, {entry:'next-trains'}, 'clock +60000');
+  expect(calls).toEqual([{op:'state', widget:{entry:'next-trains'}, availability:true}, '+60000', '+60000']);
+  expect((await widgetStep(session, {entry:'next-trains'}, 'screenshot a.png'))[1].path).toBe(resolve('a.png'));
+  await widgetStep(session, {entry:'next-trains'}, 'clock +60000', 'activity');
+  await widgetStep(session, {entry:'departure'}, 'clock +60000', 'activity');
+  expect(calls.filter(c => c.availability)).toEqual([
+    {op:'state', widget:{entry:'next-trains'}, availability:true},
+    {op:'state', activity:{entry:'next-trains'}, availability:true},
+    {op:'state', activity:{entry:'departure'}, availability:true},
+  ]);
+  const refused = {clock: async () => { throw Error('the refused address must not move the clock'); }, op: async () => ({error:'no gallery'})};
+  await expect(widgetStep(refused, {entry:'next-trains'}, 'clock +60000')).rejects.toThrow('no gallery');
+});
+
+test('backend diagnostics name the selected source and warn when a saved selection shadows the literal', async () => {
+  const {backendOriginSelection, backendOriginWarning} = await import('../js/bake/src/typescript.mjs');
+  const {backendOriginSource, resetBackends} = await import('./agent-test.mjs');
+  const {parseSync} = await import('rolldown/utils');
+  const dir=mkdtempSync(resolve(tmpdir(),'exact-origin-source-'));
+  const literal='http://127.0.0.1:1', saved='http://127.0.0.1:2', explicit='http://127.0.0.1:3';
+  const code=`const origin = '${literal}';`;
+  try {
+    writeFileSync(resolve(dir,'app.ts'),code);
+    expect(backendOriginSelection(dir,{})).toBe(null);
+    expect(backendOriginSource(dir,literal,{})).toBe('app.ts origin literal');
+    mkdirSync(resolve(dir,'.exact'));
+    writeFileSync(resolve(dir,'.exact/backend-origin'),saved);
+    const selection=backendOriginSelection(dir,{});
+    expect(selection).toEqual({origin:saved,source:'.exact/backend-origin'});
+    expect(backendOriginSource(dir,saved,{})).toBe('.exact/backend-origin');
+    expect(backendOriginSource(dir,explicit,{EXACT_BACKEND_ORIGIN:explicit})).toBe('EXACT_BACKEND_ORIGIN');
+    expect(backendOriginSource(dir,'http://127.0.0.1:4',{})).toContain('rebuild');
+    expect(backendOriginWarning(code,selection,parseSync)).toContain(`overriding the app.ts origin literal "${literal}"`);
+    expect(backendOriginWarning(`const origin = '${saved}/';`,selection,parseSync)).toBe(null);
+    expect(backendOriginWarning(code,backendOriginSelection(dir,{EXACT_BACKEND_ORIGIN:explicit}),parseSync)).toBe(null);
+    rmSync(resolve(dir,'.exact/backend-origin'));
+    await expect(resetBackends([literal],null,1000,{dir})).rejects.toThrow('(source: app.ts origin literal)');
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+
+// LLP 1153 D4: a setting app.ts reads at build (`import.meta.env.NAME`), declared in app.json's `env`.
+test('a setting is read from the environment, then .env.local, then .env, and what Bun loaded from them is never the environment', async () => {
+  const {settingValues} = await import('../js/bake/src/__exact_env.mjs');
+  const dir=mkdtempSync(resolve(tmpdir(),'exact-settings-'));
+  // The environment a command started in `dir` with `given` hands its processes: a real Bun, which loads the files
+  // there, and the note its first exact2 script takes (`noteBunLoaded`).
+  const module=JSON.stringify(resolve(import.meta.dir,'../js/bake/src/__exact_env.mjs'));
+  // What a process needs to run on each system, and no NODE_ENV (this runner's `test` would keep Bun from `.env.local`).
+  const base=Object.fromEntries(['PATH','Path','HOME','SystemRoot','TEMP','TMP','USERPROFILE','LOCALAPPDATA'].filter(k=>process.env[k]!==undefined).map(k=>[k,process.env[k]]));
+  const launched=given=>{
+    const r=Bun.spawnSync([process.execPath,'-e',`import(${module}).then(m=>{m.noteBunLoaded();console.log(JSON.stringify(process.env))})`],{cwd:dir,env:{...base,...given}});
+    if (r.exitCode!==0) throw new Error(r.stderr.toString());
+    return JSON.parse(r.stdout.toString());
+  };
+  try {
+    writeFileSync(resolve(dir,'.env'),'# the shared values\nA=a-env\nB="b-env # quoted, not a comment" # a comment\nC=c-env\n');
+    writeFileSync(resolve(dir,'.env.local'),"B='b-local'\n");
+    writeFileSync(resolve(dir,'.env.development'),'D=d-development\n');
+    const names=['A','B','C','D'], files={A:{value:'a-env',source:'.env'},B:{value:'b-local',source:'.env.local'},C:{value:'c-env',source:'.env'},D:null};
+    expect(settingValues(dir,names,{})).toEqual(files);
+    // Bun put the files in the environment before any script ran: each value is still the file's, and
+    // `.env.development`, which Bun reads and this does not, sets nothing.
+    const loaded=launched({}), exported=launched({A:'a-env',C:'c-shell',D:'d-development'});
+    expect(loaded.A).toBe('a-env');
+    expect(settingValues(dir,names,loaded)).toEqual(files);
+    // A variable the command was given is the environment's, though a file holds the same value.
+    expect(settingValues(dir,names,exported)).toEqual({...files,A:{value:'a-env',source:'environment'},C:{value:'c-shell',source:'environment'},D:{value:'d-development',source:'environment'}});
+    // And so it reaches the module, though `.env.development`, the one file that holds it, is not read.
+    writeFileSync(resolve(dir,'app.json'),JSON.stringify({env:['D']}));
+    const {parseSync}=await import('rolldown/utils'), {inlineSettings}=await import('../js/bake/src/__exact_env.mjs');
+    expect(inlineSettings('const D_ = import.meta.env.D;\n',dir,parseSync,exported)).toEqual({code:'const D_ = ("d-development" as string);\n',record:{D:{value:'d-development',source:'environment'}},reads:[{file:'app.ts',name:'D'}]});
+    // An edit after the command started: the given value still wins; the one Bun loaded gives way to the file.
+    writeFileSync(resolve(dir,'.env'),'A=a-edited\nC=c-env\n');
+    expect(settingValues(dir,['A'],exported)).toEqual({A:{value:'a-env',source:'environment'}});
+    expect(settingValues(dir,['A'],loaded)).toEqual({A:{value:'a-edited',source:'.env'}});
+    // The file removed: what Bun loaded from it is gone with it; `.env.development`, which Bun read too, sets nothing.
+    rmSync(resolve(dir,'.env'));
+    expect(settingValues(dir,['A','B','D'],loaded)).toEqual({A:null,B:{value:'b-local',source:'.env.local'},D:null});
+    expect(settingValues(dir,['A','D'],exported)).toEqual({A:{value:'a-env',source:'environment'},D:{value:'d-development',source:'environment'}});
+    // A command no exact2 script started notes nothing: what it was handed is the environment.
+    expect(settingValues(dir,['A'],{A:'a-env'})).toEqual({A:{value:'a-env',source:'environment'}});
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('import.meta.env inlines each declared setting in app.ts, its grant follows, and every misuse is refused at once', async () => {
+  const {inlineSettings,strayReads} = await import('../js/bake/src/__exact_env.mjs');
+  const {injectBackendOrigin,staticFacts} = await import('../js/bake/src/typescript.mjs');
+  const {parseSync} = await import('rolldown/utils');
+  const dir=mkdtempSync(resolve(tmpdir(),'exact-settings-'));
+  const declare=(...env)=>writeFileSync(resolve(dir,'app.json'),JSON.stringify({env}));
+  const inline=(code,env={})=>inlineSettings(code,dir,parseSync,env);
+  try {
+    declare('API_BASE_URL');
+    writeFileSync(resolve(dir,'.env'),'API_BASE_URL=http://127.0.0.1:9999\n');
+    const code="const API = import.meta.env.API_BASE_URL;\nexport const grants = `net.fetch ${API}`;\n";
+    const set=inline(code);
+    expect(set.code).toBe('const API = ("http://127.0.0.1:9999" as string);\nexport const grants = `net.fetch ${API}`;\n');
+    expect(set.record).toEqual({API_BASE_URL:{value:'http://127.0.0.1:9999',source:'.env'}});
+    expect(staticFacts(set.code,parseSync).grants).toBe('net.fetch http://127.0.0.1:9999');
+    // Exported, wrapped, or with a default the environment overrides; a const origin it sets is one the backend selection may move.
+    expect(inline("export const API = (import.meta.env['API_BASE_URL'] ?? 'http://x') as string;",{API_BASE_URL:'https://api.example'}).code).toBe('export const API = ("https://api.example") as string;');
+    const origin=inline("const origin = import.meta.env.API_BASE_URL;\nexport const grants = `net.fetch ${origin}`;\n").code;
+    expect(staticFacts(injectBackendOrigin(origin,'http://127.0.0.1:4790',parseSync),parseSync).grants).toBe('net.fetch http://127.0.0.1:4790');
+    rmSync(resolve(dir,'.env'));
+    expect(inline("const API = import.meta.env.API_BASE_URL ?? `http://x`;").record).toEqual({API_BASE_URL:{value:'http://x',source:'default'}});
+    expect(() => inline(code)).toThrow("import.meta.env.API_BASE_URL has no value: set it in the environment, in .env.local or in .env beside app.json (read in that order), or write a default: import.meta.env.API_BASE_URL ?? '…'");
+    // Each refusal at once, by name and place.
+    declare('API_BASE_URL','UNREAD','lower');
+    const misuse="const API = import.meta.env.API_BASE_URL ?? compute();\nconst MODE = import.meta.env.MODE;\nlet other = import.meta.env.API_BASE_URL;\nexport function f() { return import.meta.env.API_BASE_URL; }\n";
+    expect(() => inline(misuse)).toThrow([
+      `app.json's "env": "lower" is not a setting's name (import.meta.env names are [A-Z][A-Z0-9_]*)`,
+      "app.ts:3:13: import.meta.env is read only in a top-level const of an app-local module: const API = import.meta.env.API_BASE_URL, with ?? 'a default' or without, then API where it is used",
+      "app.ts:4:30: import.meta.env is read only in a top-level const of an app-local module: const API = import.meta.env.API_BASE_URL, with ?? 'a default' or without, then API where it is used",
+      `app.ts:2:14: import.meta.env.MODE is not declared: add "MODE" to app.json's "env" (every declared value is public: it ships in the module on every host)`,
+      `import.meta.env.UNREAD: app.json's "env" declares it, and app.ts and its app-local imports read it nowhere: read it as const X = import.meta.env.UNREAD, or remove it from "env"`,
+      "app.ts:1:13: import.meta.env.API_BASE_URL's default after ?? must be a string literal",
+    ].join('\n'));
+    // One name read twice takes one default.
+    declare('API_BASE_URL');
+    expect(inline("const A = import.meta.env.API_BASE_URL ?? 'http://a';\nconst B = import.meta.env.API_BASE_URL ?? 'http://a';\n").code).toBe('const A = ("http://a" as string);\nconst B = ("http://a" as string);\n');
+    expect(() => inline("const A = import.meta.env.API_BASE_URL ?? 'http://a';\nconst B = import.meta.env.API_BASE_URL ?? 'http://b';\nconst C = import.meta.env.API_BASE_URL;\n")).toThrow([
+      'app.ts:2:11: import.meta.env.API_BASE_URL is read again with "http://b", and at app.ts:1:11 with "http://a": read it once, or give every read the same default',
+      'app.ts:3:11: import.meta.env.API_BASE_URL is read again with no default, and at app.ts:1:11 with "http://a": read it once, or give every read the same default',
+    ].join('\n'));
+    // Another module's read is found where the bundle captures it.
+    expect(strayReads(resolve(dir,'api.ts'),'export const API = import.meta.env.API_BASE_URL;\n',(c,o)=>parseSync('api.ts',c,o),at=>`api.ts${at}`))
+      .toEqual(["api.ts:1:20: import.meta.env is read only in a top-level const of an app-local module: const API = import.meta.env.API_BASE_URL, with ?? 'a default' or without, then API where it is used"]);
+    // However it is spelled: a comment between the words is still the read.
+    expect(strayReads(resolve(dir,'index.js'),'export const API = import/* a comment */.meta.env.API_BASE_URL;\n',(c,o)=>parseSync('index.js',c,o),at=>`pkg@1.0.0 (index.js${at})`,true))
+      .toEqual(['pkg@1.0.0 (index.js:1:20) reads import.meta.env, which only app-local modules may: an app-local module reads the setting (const API = import.meta.env.API_BASE_URL) and passes it in']);
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+
+test('a setting is named the backend\'s source only where the grant takes it, and the origin literal comes first', async () => {
+  const {backendOriginSource,nativeFetchOrigins}=await import('./agent-test.mjs');
+  const dir=mkdtempSync(resolve(tmpdir(),'exact-settings-source-')), origin='http://127.0.0.1:4790';
+  mkdirSync(resolve(dir,'.exact'),{recursive:true});
+  writeFileSync(resolve(dir,'.exact/typescript-inputs.json'),JSON.stringify({modules:[['app.ts',resolve(dir,'app.ts')]],types:[]}));
+  try {
+    writeFileSync(resolve(dir,'app.json'),JSON.stringify({env:['API_BASE_URL','PICTURES']}));
+    writeFileSync(resolve(dir,'.env'),`API_BASE_URL=${origin}\nPICTURES=${origin}/pictures\n`);
+    // The grant takes the literal; a setting at the same origin is for something else.
+    writeFileSync(resolve(dir,'app.ts'),`const origin = '${origin}';\nconst PICTURES = import.meta.env.PICTURES;\nexport const grants = \`net.fetch \${origin}\`;\n`);
+    expect(backendOriginSource(dir,origin,{})).toBe('app.ts origin literal');
+    // The grant takes the setting's const.
+    writeFileSync(resolve(dir,'app.ts'),`const API = import.meta.env.API_BASE_URL;\nconst PICTURES = import.meta.env.PICTURES;\nexport const grants = \`net.fetch \${API}\`;\n`);
+    expect(backendOriginSource(dir,origin,{})).toBe('import.meta.env.API_BASE_URL from .env');
+    // Another captured module owns a setting unrelated to this grant.
+    mkdirSync(resolve(dir,'src'));
+    writeFileSync(resolve(dir,'src/pictures.ts'),'export const PICTURES = import.meta.env.PICTURES;\n');
+    writeFileSync(resolve(dir,'.exact/typescript-inputs.json'),JSON.stringify({modules:['app.ts','src/pictures.ts'].map(file=>[file,resolve(dir,file)]),types:[]}));
+    writeFileSync(resolve(dir,'app.ts'),"import { PICTURES } from './src/pictures';\nconst API = import.meta.env.API_BASE_URL;\nexport const grants = `net.fetch ${API}`;\n");
+    expect(backendOriginSource(dir,origin,{})).toBe('import.meta.env.API_BASE_URL from .env');
+    // No grant takes a setting at that origin.
+    writeFileSync(resolve(dir,'app.ts'),`const PICTURES = import.meta.env.PICTURES;\nexport const grants = 'net.fetch http://127.0.0.1:1';\n`);
+    expect(backendOriginSource(dir,origin,{})).toContain('built net.fetch grant');
+    writeFileSync(resolve(dir,'app.json'),'{}');
+    writeFileSync(resolve(dir,'lines.ts'), "export const LINES = ['secret.keep session.refresh'];");
+    writeFileSync(resolve(dir,'.exact/typescript-inputs.json'),JSON.stringify({modules:['app.ts','lines.ts'].map(file=>[file,resolve(dir,file)]),edges:[['app.ts','./lines','import','lines.ts']],types:[]}));
+    writeFileSync(resolve(dir,'app.ts'), `import { LINES } from './lines';\nexport const grants = ['net.fetch https://api.example.com', ...LINES].join('\\n');`);
+    expect(nativeFetchOrigins(dir,{})).toEqual(['https://api.example.com']);
+    writeFileSync(resolve(dir,'app.json'),JSON.stringify({env:['API_BASE_URL','PICTURES']}));
+    writeFileSync(resolve(dir,'app.ts'), `import { LINES } from './lines';\nconst API = import.meta.env.API_BASE_URL;\nconst PICTURES = import.meta.env.PICTURES;\nexport const grants = [\`net.fetch \${API}\`, ...LINES].join('\\n');`);
+    expect(backendOriginSource(dir,origin,{})).toBe('import.meta.env.API_BASE_URL from .env');
+    expect(nativeFetchOrigins(dir,{})).toEqual([origin]);
+    // As JavaScript reads it: spacing inside the template, and a grant in a comment, which is none.
+    writeFileSync(resolve(dir,'app.ts'),`const API = import.meta.env.API_BASE_URL;\nconst PICTURES = import.meta.env.PICTURES;\nexport const grants = \`net.fetch \${ API }\`;\n`);
+    expect(backendOriginSource(dir,origin,{})).toBe('import.meta.env.API_BASE_URL from .env');
+    writeFileSync(resolve(dir,'app.ts'),`const API = import.meta.env.API_BASE_URL;\nconst PICTURES = import.meta.env.PICTURES;\n// export const grants = \`net.fetch \${API}\`;\nexport const grants = 'net.fetch ${origin}/v2';\n`);
+    expect(backendOriginSource(dir,origin,{})).toContain('built net.fetch grant');
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test("another host's crate or Android's Gradle files are no input of the Apple, web or plan check", async () => {
+  const {receiptChanges,webInputs}=await import('./agent-launch.mjs');
+  const {planSources}=await import('./agent-build.mjs');
+  const {resolveApp,patchLines}=await import('./app.mjs');
+  const dir=realpathSync(mkdtempSync(resolve(tmpdir(),'exact-other-hosts-'))), before=process.env.EXACT_APP_DIR;
+  try {
+    // An app that writes its own host crates writes their workspace too (LLP 1153.003 D3).
+    const hosts=['android','windows','linux','web'];
+    writeFileSync(resolve(dir,'Cargo.toml'),`[workspace]\nmembers = ${JSON.stringify(hosts)}\nresolver = "2"\n\n[patch.crates-io]\n${patchLines(dir).join('\n')}\n`);
+    writeFileSync(resolve(dir,'rust-toolchain.toml'),`[toolchain]\nchannel = "${PINNED_RUST}"\n`);
+    const files=['app.json','app.contract','gradle.lockfile','gradle-verification.xml',
+      ...hosts.flatMap(host=>[`${host}/Cargo.toml`,`${host}/src/lib.rs`])];
+    const inputTime=new Date('2026-01-01T00:00:00Z'), builtTime=new Date('2026-01-01T00:01:00Z'), edited=new Date('2026-01-01T00:02:00Z');
+    for (const file of ['Cargo.toml','rust-toolchain.toml']) utimesSync(resolve(dir,file),inputTime,inputTime);
+    for (const file of files) {
+      mkdirSync(dirname(resolve(dir,file)),{recursive:true});
+      writeFileSync(resolve(dir,file),file==='app.json'?JSON.stringify({name:'Hosts',app:{id:'com.exact.hosts',name:'Hosts'}}):file==='app.contract'?'component App\n  view\n    text "x"\n'
+        :file.endsWith('/Cargo.toml')?`[package]\nname = "hosts-${dirname(file)}"\nversion = "0.0.0"\nedition = "2021"\n`:'');
+      utimesSync(resolve(dir,file),inputTime,inputTime);
+    }
+    const app=resolveApp(dir), receipt=resolve(dir,'target/receipt.json');
+    mkdirSync(dirname(receipt),{recursive:true});
+    writeFileSync(receipt,JSON.stringify({target:'aarch64-apple-darwin',started:builtTime.toISOString()}));
+    utimesSync(receipt,builtTime,builtTime);
+    for (const file of files) utimesSync(resolve(dir,file),edited,edited);
+    const contract=resolve(dir,'app.contract');
+    expect(receiptChanges(receipt,app).filter(path=>path.startsWith(dir+'/')).sort()).toEqual([contract,resolve(dir,'app.json')]);
+    expect(webInputs(app,true,+builtTime).app.filter(path=>!path.includes('/.exact/')).sort()).toEqual([contract,resolve(dir,'app.json'),resolve(dir,'web/Cargo.toml'),resolve(dir,'web/src/lib.rs')]);
+    expect(Object.keys(planSources(app))).toEqual([contract]);
+  } finally {
+    if (before===undefined) delete process.env.EXACT_APP_DIR; else process.env.EXACT_APP_DIR=before;
+    rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test('a native build is stale when a setting its module inlined has another value now', async () => {
+  const {receiptChanges}=await import('./agent-launch.mjs');
+  const {resolveApp}=await import('./app.mjs');
+  const {simulatorChildEnv}=await import('../host/apple/devices.mjs');
+  const dir=mkdtempSync(resolve(tmpdir(),'exact-settings-native-')), name='EXACT_TEST_SETTING', before=process.env.EXACT_APP_DIR;
+  try {
+    writeFileSync(resolve(dir,'app.json'),JSON.stringify({name:'Native',app:{id:'com.exact.native',name:'Native'},env:[name]}));
+    writeFileSync(resolve(dir,'app.contract'),'component App\n  view\n    text "x"\n');
+    // Separate file mtimes from the receipt's millisecond precision; only the setting changes.
+    const inputTime=new Date('2026-01-01T00:00:00Z'), builtTime=new Date('2026-01-01T00:01:00Z');
+    for (const file of ['app.json','app.contract']) utimesSync(resolve(dir,file),inputTime,inputTime);
+    const app=resolveApp(dir), receipt=resolve(dir,'target/receipt.json');
+    mkdirSync(dirname(receipt),{recursive:true});
+    // As completeBuild records a Mac build whose bake inlined the setting from the environment.
+    writeFileSync(receipt,JSON.stringify({target:'aarch64-apple-darwin',started:builtTime.toISOString(),
+      build:{binary:{inputs:[],missing:[],directories:[]},settings:{dir,env:{[name]:{value:'http://a.example',source:'environment'}}}}}));
+    utimesSync(receipt,builtTime,builtTime);
+    process.env[name]='http://a.example';
+    try {
+      expect(receiptChanges(receipt,app)).toEqual([]);
+      process.env[name]='http://b.example';
+      expect(receiptChanges(receipt,app)).toEqual([`import.meta.env.${name}`]);
+    } finally { delete process.env[name]; }
+    // Unset now, and in no file: the build's value is gone too.
+    expect(receiptChanges(receipt,app)).toEqual([`import.meta.env.${name}`]);
+    // LLP 1153.002 D2: a Mac or Windows drive starts the app with this environment, so a marked name it sets (empty too) is the launch's; an iOS drive's never reaches the app.
+    for (const [platform,stale] of [['macos',[]],['windows',[]],['ios',[`import.meta.env.${name}`]]]) for (const given of ['http://launch.example','']) {
+      writeFileSync(receipt,JSON.stringify({target:'aarch64-apple-darwin',started:builtTime.toISOString(),build:{compat:{inputs:{platform}},binary:{inputs:[],missing:[],directories:[]},settings:{dir,env:{[name]:{value:'http://a.example',source:'environment',launch:true}}}}})); utimesSync(receipt,builtTime,builtTime); process.env[name]=given;
+      try { expect(receiptChanges(receipt,app)).toEqual(stale); } finally { delete process.env[name]; }
+      // A drive that starts the app with its own environment (`open({ env })`) is judged by it: unset here, set there.
+      expect([receiptChanges(receipt,app,{launch:{[name]:given}}),receiptChanges(receipt,app,{launch:{}})]).toEqual([[],[`import.meta.env.${name}`]]);
+      // A Windows app reads the name without regard to case, as Windows does; elsewhere the case must match. The
+      // receipt says which: the check never asks this machine.
+      const mixed=name[0]+name.slice(1).toLowerCase();
+      expect(receiptChanges(receipt,app,{launch:{[mixed]:given}})).toEqual(platform==='windows' ? [] : [`import.meta.env.${name}`]);
+      // A simulator gives the app the driver's `SIMCTL_CHILD_` variables, without the prefix (agent.mjs `openIOS`).
+      expect(receiptChanges(receipt,app,{launch:simulatorChildEnv({[`SIMCTL_CHILD_${name}`]:given,[name]:'http://ignored.example'})})).toEqual([]);
+      // Unsaid, as the check before a drive asks (agent-build.mjs `buildFirst`): a Mac or Windows app's launch is this
+      // environment, an iOS app's this environment's `SIMCTL_CHILD_` variables. The build's value came from the
+      // environment alone, with no default and no `.env`, and is unset here.
+      process.env[platform==='ios' ? `SIMCTL_CHILD_${name}` : name]=given;
+      try { expect(receiptChanges(receipt,app)).toEqual([]); } finally { delete process.env[`SIMCTL_CHILD_${name}`]; delete process.env[name]; }
+    }
+  } finally {
+    if (before===undefined) delete process.env.EXACT_APP_DIR; else process.env.EXACT_APP_DIR=before;
+    rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test('a path a build script watches that was absent at build is unchanged while absent; appearing or going is a change', async () => {
+  const {receiptChanges}=await import('./agent-launch.mjs');
+  const dir=mkdtempSync(resolve(tmpdir(),'exact-watched-absent-'));
+  try {
+    // A path dependency beside the app whose build script watches `../../.env`, as Cargo's dep-info then names it.
+    const env=resolve(dir,'.env'), lib=resolve(dir,'vendor/watcher/src/lib.rs'), app=resolve(dir,'app');
+    for (const path of [lib, resolve(app,'app.contract')]) { mkdirSync(dirname(path),{recursive:true}); writeFileSync(path,''); }
+    const fixture={dir:app,workspace:app,target:resolve(app,'target'),manifest:{},crate:()=>'native-apple'};
+    const info=resolve(fixture.target,'aarch64-apple-darwin/debug/libnative_apple.d');
+    mkdirSync(dirname(info),{recursive:true});
+    writeFileSync(info,`${resolve(fixture.target,'aarch64-apple-darwin/debug/libnative_apple.a')}: ${lib} ${env}\n`);
+    const receipt=resolve(app,'receipt.json');
+    const write=(missing)=>writeFileSync(receipt,JSON.stringify({target:'aarch64-apple-darwin',started:new Date(Date.now()+1000).toISOString(),
+      build:{binary:{inputs:[],missing,directories:[]}}}));
+    write([env]);
+    expect(receiptChanges(receipt,fixture)).toEqual([]);
+    writeFileSync(env,'API=1\n');
+    expect(receiptChanges(receipt,fixture)).toEqual([env]);
+    // Present when the build ran (so not in `missing`), gone now.
+    write([]); rmSync(env);
+    expect(receiptChanges(receipt,fixture)).toEqual([env]);
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('a Linux or Android build is stale when a setting the executable holds has another value now, or none is bound to it', async () => {
+  const {bakedSettingChanges}=await import('./agent-launch.mjs');
+  const {recordBuiltSettings}=await import('../js/bake/src/__exact_env.mjs');
+  const dir=mkdtempSync(resolve(tmpdir(),'exact-settings-linux-')), name='EXACT_TEST_SETTING', key=`import.meta.env.${name}`;
+  const app={dir,manifest:{env:[name]}}, inlined=value=>JSON.stringify({env:{[name]:{value,source:'environment'}}});
+  try {
+    // The binary embeds the bytecode its build script baked; the receipt beside it records what that bake inlined.
+    const out=resolve(dir,'target/host-dev/build/envapp-linux-0123/out'), bin=resolve(dir,'target/host-dev/envapp-linux');
+    mkdirSync(out,{recursive:true});
+    writeFileSync(resolve(out,'app.hbc'),'');
+    writeFileSync(resolve(out,'app.module.json'),inlined('http://a.example'));
+    writeFileSync(bin,'linked with a');
+    writeFileSync(`${bin}.d`,`${bin}: ${resolve(dir,'linux/src/main.rs')} ${resolve(out,'app.hbc')}\n`);
+    recordBuiltSettings(bin,app);
+    const apk=resolve(dir,'app-release.apk');
+    writeFileSync(apk,'packaged with a');
+    recordBuiltSettings(apk,app,out);
+    const changes=()=>[bakedSettingChanges(bin,app),bakedSettingChanges(apk,app)];
+    process.env[name]='http://a.example';
+    try {
+      expect(changes()).toEqual([[],[]]);
+      process.env[name]='http://b.example';
+      expect(changes()).toEqual([[key],[key]]);
+      // A rebuild stopped after its bake and before the link: a receipt says b, the executable still holds a.
+      writeFileSync(resolve(out,'app.module.json'),inlined('http://b.example'));
+      expect(changes()).toEqual([[key],[key]]);
+      // Another build replaced them and recorded nothing: no record is bound to these, so build again.
+      writeFileSync(bin,'linked with b'); writeFileSync(apk,'packaged with b');
+      expect(changes()).toEqual([[`${bin}.settings.json (none, or another build's)`],[`${apk}.settings.json (none, or another build's)`]]);
+      // A build that finished records what it linked.
+      recordBuiltSettings(bin,app); recordBuiltSettings(apk,app,out);
+      expect(changes()).toEqual([[],[]]);
+      // A setting a launch may give (LLP 1153.002 D2): where a launch gives it (a Linux executable) the environment's
+      // value, empty or not, is the launch's and no change; where the build's value runs (Android) it is one. Unset,
+      // the build's own value counts again.
+      writeFileSync(resolve(out,'app.module.json'),JSON.stringify({env:{[name]:{value:'http://b.example',source:'environment',launch:true}}}));
+      recordBuiltSettings(bin,app); recordBuiltSettings(apk,app,out);
+      for (const given of ['http://launch.example','']) {
+        process.env[name]=given;
+        expect([bakedSettingChanges(bin,app,{launch:process.env}),bakedSettingChanges(apk,app)]).toEqual([[],[key]]);
+      }
+      delete process.env[name];
+      expect(bakedSettingChanges(bin,app,{launch:process.env})).toEqual([key]);
+      // Unset here, and given in the environment the drive starts the executable with (`open({ env })`).
+      expect(bakedSettingChanges(bin,app,{launch:{...process.env,[name]:'http://launch.example'}})).toEqual([]);
+    } finally { delete process.env[name]; }
+    // An app that declares no setting has none to compare.
+    expect(bakedSettingChanges(bin,{dir,manifest:{}})).toEqual([]);
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('activity addresses use the gallery reads and keep state separate from the app', async () => {
+  const { widgetStep } = await import('./agent-widget.mjs');
+  const state = '{"train":233}';
+  const parsed = parseFlags(['--app', 'caltrain', 'ios', 'activity', 'departure', '--placement', 'expanded', '--state', state, '--sim', 'lane', 'tree', 'screenshot activity.png', 'state']);
+  expect(parsed.flags.activity).toEqual({entry:'departure', placement:'expanded', state});
+  expect(parsed.rest).toEqual(['ios', 'tree', 'screenshot activity.png', 'state']);
+  expect(parseFlags(['macos', 'activity', 'service-alert', 'state']).flags.activity.placement).toBe('lockScreen');
+  for (const json of ['[]', 'null', '3', '{']) expect(() => parseFlags(['ios', 'activity', 'departure', '--state', json, 'state'])).toThrow('JSON object');
+  expect(() => parseFlags(['ios', 'activity', 'departure', '--placement', 'wrong', 'tree'])).toThrow('activity --placement');
+  expect(() => parseFlags(['ios', 'activity', 'departure', 'tap follow'])).toThrow('activity: tree, state');
+  const calls = [], session = {op: async req => { calls.push(req); return req; }, clock: async value => value};
+  await widgetStep(session, parsed.flags.activity, 'tree', 'activity');
+  await widgetStep(session, parsed.flags.activity, 'clock +60000', 'activity');
+  expect(calls).toEqual([{op:'tree', activity:parsed.flags.activity}, {op:'state', activity:parsed.flags.activity, availability:true}]);
+});
+
+
+test('permission and bind values do not occupy the gallery command word', async () => {
+  const {widgetArguments} = await import('./agent-widget.mjs');
+  for (const flag of ['--permission', '--bind']) {
+    const parsed = widgetArguments([flag, 'fixture', 'ios', 'activity', 'departure', 'state']);
+    expect(parsed.activity).toEqual({entry:'departure', placement:'lockScreen'});
+    expect(parsed.argv).toEqual([flag, 'fixture', 'ios', 'state']);
+  }
+});
+
+test('missing Maven locks name the app command and require both lock and verification files', async () => {
+  const { androidLockCommand, mavenLocksPresent } = await import('./agent-android.mjs');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-maven-')), error = console.error, said = [];
+  try {
+    console.error = line => said.push(line);
+    const app = { dir, name: 'shop' }, maven = ['androidx.browser:browser:1.9.0'];
+    expect(mavenLocksPresent(app, maven)).toBe(false);
+    const root = resolve(import.meta.dir, '..');
+    expect(said.at(-1)).toContain(`by running in '${root}': bun scripts/agent-android.mjs build 'shop' --apk --write-locks, with EXACT_APP_DIR set to '${dir}',`);
+    expect(androidLockCommand({ dir: resolve(root, 'packages/camera/test/fixture'), name: 'fixture' })).toBe(`in '${root}': bun scripts/agent-android.mjs build 'fixture' --apk --write-locks, with EXACT_APP_DIR set to '${resolve(root, 'packages/camera/test/fixture')}'`);
+    expect(androidLockCommand({ dir: resolve(root, 'apps/caltrain'), name: 'caltrain' })).toBe(`in '${root}': bun scripts/agent-android.mjs build 'caltrain' --apk --write-locks`);
+    writeFileSync(resolve(dir, 'exact.mjs'), '');
+    expect(mavenLocksPresent(app, maven)).toBe(false);
+    expect(said.at(-1)).toContain(`by running in '${dir}': bun exact.mjs android --write-locks,`);
+    for (const file of ['gradle.lockfile', 'gradle-verification.xml']) {
+      writeFileSync(resolve(dir, file), 'locked');
+      if (file === 'gradle.lockfile') expect(mavenLocksPresent(app, maven)).toBe(false);
+    }
+    expect(mavenLocksPresent(app, maven)).toBe(true);
+    rmSync(resolve(dir, 'gradle.lockfile'));
+    expect(mavenLocksPresent(app, maven)).toBe(false);
+    expect(mavenLocksPresent(app, [])).toBe(true);
+  } finally { console.error = error; rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+test('a widget address carries a configuration of parameter names to values', async () => {
+  const {widgetArguments} = await import('./agent-widget.mjs');
+  const parsed = widgetArguments(['ios', 'widget', 'plan', '--configuration', '{"categories":"three"}', '--family', 'systemLarge', 'state']);
+  expect(parsed.widget).toEqual({entry:'plan', configuration:'{"categories":"three"}', family:'systemLarge'});
+  expect(parsed.argv).toEqual(['ios', 'state']);
+  for (const bad of ['three', '[]', '{"categories":3}'])
+    expect(() => widgetArguments(['ios', 'widget', 'plan', '--configuration', bad, 'state'])).toThrow('widget --configuration: expected a JSON object');
+});
+
+
+test('a backend flag keeps its source through child builds and an environment override replaces it', async () => {
+  const { backendOriginSelection, selectBackendOrigin } = await import('../js/bake/src/typescript.mjs');
+  const env = {};
+  selectBackendOrigin('https://chosen.example/', env);
+  expect(backendOriginSelection('.', env)).toEqual({ origin: 'https://chosen.example', source: '--backend' });
+  env.EXACT_BACKEND_ORIGIN = 'https://other.example';
+  expect(backendOriginSelection('.', env)).toEqual({ origin: 'https://other.example', source: 'EXACT_BACKEND_ORIGIN' });
+});
+
+test('build inputs follow recorded JavaScript modules and directory entries', async () => {
+  const { notBuildInput } = await import('./agent-launch.mjs');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'exact-module-graph-')));
+  try {
+    const files = {
+      'app.ts': "import { a } from './helper';\nimport { b } from './helpers';\nimport c from './view';\n", 'helper.js': "export { d } from './deep';\n",
+      'deep.mjs': 'export const d = 1;\n', 'helpers/index.js': "import './more/x';\n", 'helpers/more/x.cjs': '', 'view.jsx': "import './y';\n", 'y.js': '', 'unused.js': '',
+    };
+    for (const [name, text] of Object.entries(files)) { mkdirSync(dirname(join(dir, name)), { recursive: true }); writeFileSync(join(dir, name), text); }
+    mkdirSync(resolve(dir,'.exact'),{recursive:true});
+    writeFileSync(resolve(dir,'.exact/typescript-inputs.json'),JSON.stringify({modules:Object.keys(files).filter(file=>file!=='unused.js').map(file=>[file,resolve(dir,file)]),types:[]}));
+    const input = notBuildInput(dir);
+    expect(Object.keys(files).filter(name => input(join(dir, name)))).toEqual(['unused.js']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('an Apple build is not stale for a Contract file it did not compile, edited while it ran', async () => {
+  const { receiptChanges } = await import('./agent-launch.mjs');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'exact-contract-sources-')));
+  try {
+    const files = ['app.contract', 'parts/row.contract', 'draft.contract', 'watch.contract', 'modules/apple/view.contract'];
+    writeFileSync(join(dir, 'app.json'), '{"watch":{"source":"watch.contract"}}');
+    for (const name of files) { mkdirSync(dirname(join(dir, name)), { recursive: true }); writeFileSync(join(dir, name), ''); }
+    const receipt = join(dir, 'receipt.json'), started = new Date(Date.now() - 60_000), edited = new Date(Date.now() - 30_000);
+    const app = { dir, target: join(dir, 'missing-target'), manifest: {}, crate: () => 'fixture-apple' };
+    const changed = (graph) => {
+      writeFileSync(receipt, JSON.stringify({ target: 'aarch64-apple-darwin', started: started.toISOString(), build: { graph } }));
+      for (const name of files) utimesSync(join(dir, name), edited, edited);
+      return receiptChanges(receipt, app).map(path => path.slice(dir.length + 1)).filter(name => name.endsWith('.contract')).sort();
+    };
+    expect(changed({ contractSources: [join(dir, 'app.contract'), join(dir, 'parts/row.contract')] })).toEqual(['app.contract', 'modules/apple/view.contract', 'parts/row.contract', 'watch.contract']);
+    // A receipt that does not list them keeps every one.
+    expect(changed({})).toEqual([...files].sort());
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

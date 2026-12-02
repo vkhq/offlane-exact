@@ -1,0 +1,24 @@
+{
+  "kind": "implementation",
+  "implements": "@exact/background@^1.0",
+  "platform": "apple",
+  "targets": [
+    "ios",
+    "macos"
+  ],
+  "shapes": {},
+  "options": {
+    "registerSync": { "requiresExternalPower": "bool" },
+    "registerPeriodicSync": { "task": "enum<refresh|processing>", "requiresExternalPower": "bool" }
+  },
+  "names": [],
+  "views": [],
+  "hatches": [],
+  "sources": {
+    "swift": [
+      "Background.swift"
+    ]
+  },
+  "artifacts": [],
+  "class": "BackgroundModule"
+}

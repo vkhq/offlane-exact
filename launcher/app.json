@@ -1,0 +1,30 @@
+{
+  "host": {
+    "web": {},
+    "macos": {
+      "minimumOS": "14.0",
+      "window": {
+        "width": 900,
+        "height": 700
+      }
+    },
+    "linux": {}
+  },
+  "deploy": {
+    "store": {
+      "web": "0",
+      "macos": "0",
+      "linux": "0"
+    }
+  },
+  "$schema": ".exact/checkout/scripts/app.schema.json",
+  "name": "Offlane Launcher",
+  "short_name": "Offlane Launcher",
+  "id": "app.offlane.launcher-exact",
+  "start_url": "/",
+  "display": "standalone",
+  "app": {
+    "id": "app.offlane.launcher-exact",
+    "name": "Offlane Launcher"
+  }
+}

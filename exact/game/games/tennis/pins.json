@@ -1,0 +1,26 @@
+{
+  "ticks": {
+    "0": "0xe01436f6f27402f7",
+    "1420": "0xabf0724dcb9e3028"
+  },
+  "saves": {
+    "continuation": "882bbda5464b90bff5f98bbc4edee70a71e84ec17f4939e0c3a2813ee8c7b6b6"
+  },
+  "hosts": [
+    "linux",
+    "web"
+  ],
+  "modes": [
+    "0",
+    "1",
+    "fresh-game"
+  ],
+  "profiles": [
+    "gpu-dev"
+  ],
+  "inputs": "434ee39d931c2dd4acbe8fb9ea574e8b6df429afbf1f1d3ab606c3ed13360c25",
+  "sourceInputs": "e0edc4829de7ef736660e7ec8b224180a56839522f436e420195f71d2bb713d7",
+  "game": "tennis",
+  "generated": "bun game/prove.mjs tennis --repin --hosts 'linux,web'",
+  "at": "585372dfe6c25561a4c5ead041417fc0c4ee5705"
+}

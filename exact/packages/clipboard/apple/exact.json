@@ -1,0 +1,26 @@
+{
+  "kind": "implementation",
+  "implements": "@exact/clipboard@^1.0",
+  "platform": "apple",
+  "targets": [
+    "ios",
+    "macos"
+  ],
+  "shapes": {},
+  "options": {
+    "write": {
+      "localOnly": "bool",
+      "expirationDate": "number"
+    }
+  },
+  "names": [],
+  "views": [],
+  "hatches": [],
+  "sources": {
+    "swift": [
+      "Clipboard.swift"
+    ]
+  },
+  "artifacts": [],
+  "class": "ClipboardModule"
+}

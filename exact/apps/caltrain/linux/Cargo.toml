@@ -1,0 +1,39 @@
+# The Caltrain app on Linux: one executable with the runner, the kernel, the
+# data crate, the baked plan (written by build.rs, never committed), and the
+# host's painter.
+[package]
+name = "caltrain-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Caltrain on the Linux host: the app's executable"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "caltrain-linux"
+path = "src/main.rs"
+test = false
+bench = false
+
+# The pages as documents (LLP 1048.000 D9): the web build's render entry.
+[[bin]]
+name = "caltrain-render"
+path = "src/bin/caltrain-render.rs"
+test = false
+bench = false
+
+[dependencies]
+ibex2-sqlite = { path = "../../../vendor/ibex/crates/ibex2-sqlite" }
+exact-logic = { path = "../../../logic" }
+caltrain-data = { path = "../data" }
+exact-linux = { path = "../../../host/linux" }
+exact-painted = { path = "../../../host/painted" }
+exact-render = { path = "../../../host/render" }
+
+exact-linux-update = { path = "../../../host/linux-update" }
+
+[build-dependencies]
+caltrain-data = { path = "../data" }
+contract = { path = "../../../contract/cli" }
+exact-bake = { path = "../../../bake" }

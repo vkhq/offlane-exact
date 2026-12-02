@@ -1,0 +1,31 @@
+# The Messages stress app on Linux: one executable with the runner, the kernel, the
+# data crate, the baked plan (written by build.rs, never committed), and the
+# host's painter.
+[package]
+name = "messages-stress-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Messages stress on the Linux host: the app's executable"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "messages-stress-linux"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+ibex2-sqlite = { path = "../../../vendor/ibex/crates/ibex2-sqlite" }
+exact-logic = { path = "../../../logic" }
+messages-stress-data = { path = "../data" }
+exact-linux = { path = "../../../host/linux" }
+exact-painted = { path = "../../../host/painted" }
+
+
+[build-dependencies]
+serde_json = "1.0"
+messages-stress-data = { path = "../data" }
+contract = { path = "../../../contract/cli" }
+exact-bake = { path = "../../../bake" }

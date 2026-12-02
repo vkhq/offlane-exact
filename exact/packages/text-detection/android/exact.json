@@ -1,0 +1,30 @@
+{
+  "kind": "implementation",
+  "implements": "@exact/text-detection@^1.0",
+  "platform": "android",
+  "targets": [
+    "android"
+  ],
+  "shapes": {
+    "AndroidTextDetector": {
+      "script": "string"
+    },
+    "AndroidDetectedText": {
+      "recognizedLanguage": "option<string>"
+    }
+  },
+  "options": {},
+  "names": [],
+  "views": [],
+  "hatches": [],
+  "artifacts": [],
+  "sources": {
+    "kotlin": [
+      "."
+    ]
+  },
+  "maven": [
+    "com.google.mlkit:text-recognition:16.0.1"
+  ],
+  "class": "exact.textdetection.TextDetectionModule"
+}

@@ -1,0 +1,114 @@
+// The SVG parity smoke (LLP 1055.000 §5; QUEUE: LLP 1055's hand comparison
+// made a smoke): `apps/svg-gallery` drawn by Chrome (the web host) is the
+// reference; each native host draws the same pages, and every `fx-*` box is
+// cropped from both screenshots by its own host's layout, brought to one
+// pixel per point, registered within ±3 px, and compared. A fixture fails
+// beyond mean |Δ| 4/255 or 6% of pixels off by more than 32 (LLP 1055's
+// measured residue: antialiasing and Chrome's 1× raster). Failing crops are
+// written out in pairs. Run: `bun scripts/smoke.mjs svg [--hosts linux,macos,ios]`.
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { resolve } from 'node:path';
+import { boxes, shot, webBuild } from './parity.mjs';
+import { encodePng } from './png.mjs';
+
+const MEAN = 4, OFF = 0.06, BAND = 32, SLOP = 3;
+// Linux paints text in its pinned font, not Chrome's system font, and does
+// not stroke text yet: its text fixtures are held to a looser bound.
+const TEXT = /^fx-(axis|baselines|runs|boxcolor)$/;
+// A fixture is not compared on a host whose column in the schema says it
+// does not draw the row the fixture exercises (LLP 1159.000 D6): to excuse a
+// host here is to tell every author who ships to it.
+const EXERCISES = { 'fx-mix': ['mix_blend_mode', 'svg'], 'fx-box-filter': ['filter', 'box'], 'fx-image-filter': ['filter', 'box'] };
+const PAINTED = ['linux', 'windows', 'android'];
+
+/** The fixtures a host's column declares undrawn, from the schema's `hosts`. */
+export function undrawn(host, schema = JSON.parse(readFileSync(resolve(import.meta.dir, '../kernel/tables/schema.json'), 'utf8'))) {
+  return Object.entries(EXERCISES).filter(([, [field, scope]]) => (schema.styles.find((row) => row.field === field)?.hosts ?? [])
+    .some((e) => e.fidelity === 'none' && (e.host === host || (e.host === 'painted' && PAINTED.includes(host))) && (!e.on || e.on === scope))).map(([id]) => id);
+}
+// Core Animation blends in the display's colour space, CSS in sRGB (LLP
+// 1055.000 §0, stage 10): macOS's blend fixture is held to a looser share.
+const limits = (host, id) => (host === 'linux' && TEXT.test(id) ? { mean: 14, off: 0.16 } : host === 'macos' && id === 'fx-mix' ? { mean: MEAN, off: 0.16 } : { mean: MEAN, off: OFF });
+
+/** Mean |Δ| and the share of pixels off by more than `BAND`, `b` shifted by (dx, dy) over `a`'s interior. */
+function compare(a, b, dx, dy) {
+  let sum = 0, off = 0, n = 0;
+  for (let y = SLOP; y < a.height - SLOP; y++) for (let x = SLOP; x < a.width - SLOP; x++) {
+    const i = (y * a.width + x) * 4, j = ((y + dy) * b.width + x + dx) * 4;
+    let m = 0;
+    for (let c = 0; c < 3; c++) { const d = Math.abs(a.data[i + c] - b.data[j + c]); sum += d; if (d > m) m = d; }
+    if (m > BAND) off++;
+    n++;
+  }
+  return { mean: sum / (3 * n), off: off / n };
+}
+
+/** One host's fixtures on every page: `{page: {testId: RGBA crop at 1 px/pt}}`. */
+async function capture(open, host, dir, check) {
+  const s = await open({ host, app: 'svg-gallery', env: host === 'linux' ? { EXACT_PAINTER: 'cpu' } : undefined, ...(host === 'web' ? { webDist: webBuild('svg-gallery') } : {}) });
+  try {
+    const tree = await s.tree();
+    const pages = tree.nodes.map((n) => n.props?.testId).filter((t) => t?.startsWith('page-')).sort();
+    const out = {};
+    for (const page of pages) {
+      await s.tap(page);
+      await s.clock('settle');
+      out[page] = boxes(await shot(s, host, dir, page), { slop: SLOP });
+    }
+    // LLP 1055.000 D17: a tap on a tile's centre presses the element there — a point, `at` its middle: a plain
+    // tap names the `svg`, which has no press of its own, and never presses an element inside it (LLP 1012 §1).
+    if (pages.includes('page-6')) {
+      await s.tap('page-6');
+      for (const [fixture, want] of [['fx-hit', 'disc'], ['fx-bars', 'bars']]) {
+        const tile = (await s.layout()).nodes.find((n) => n.testId === fixture);
+        await s.tap(fixture, { at: [tile.w / 2, tile.h / 2] });
+        await s.clock('settle');
+        const t = await s.tree();
+        const got = t.nodes.find((n) => n.props?.testId === 'picked-label')?.props.text;
+        check(got === want, `${host} tap ${fixture}: picked ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+      }
+    }
+    return out;
+  } finally {
+    await s.close?.();
+  }
+}
+
+/** Run the comparison; `check(ok, what)` records a failure. */
+export async function svgParity({ open, check, hosts }) {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-svg-parity-'));
+  const ref = await capture(open, 'web', dir, check);
+  const rows = [];
+  for (const host of hosts) {
+    const unsupported = undrawn(host);
+    const got = await capture(open, host, dir, check);
+    for (const [page, fixtures] of Object.entries(ref)) {
+      for (const [id, a] of Object.entries(fixtures)) {
+        if (unsupported.includes(id)) { console.log(`svg parity ${host.padEnd(6)} ${page} ${id.padEnd(16)} declared unsupported`); continue; }
+        const b = got[page]?.[id];
+        if (!check(a && b && a.width === b.width && a.height === b.height, `${host} ${page} ${id}: no box to compare (off screen or missing)`)) continue;
+        let best = null;
+        for (let dy = -SLOP; dy <= SLOP; dy++) for (let dx = -SLOP; dx <= SLOP; dx++) {
+          const r = compare(a, b, dx, dy);
+          if (!best || r.mean < best.mean) best = { ...r, dx, dy };
+        }
+        const limit = limits(host, id);
+        const ok = best.mean <= limit.mean && best.off <= limit.off;
+        rows.push({ host, page, id, ...best, ok });
+        if (!check(ok, `${host} ${page} ${id}: mean |Δ| ${best.mean.toFixed(2)}/255, ${(best.off * 100).toFixed(2)}% off by > ${BAND} (limits ${limit.mean}, ${limit.off * 100}%)`)) {
+          const pair = resolve(dir, 'failed');
+          mkdirSync(pair, { recursive: true });
+          writeFileSync(resolve(pair, `${host}-${page}-${id}.png`), encodePng(b));
+          writeFileSync(resolve(pair, `web-${page}-${id}.png`), encodePng(a));
+        }
+      }
+    }
+  }
+  for (const r of rows) console.log(`svg parity ${r.host.padEnd(6)} ${r.page} ${r.id.padEnd(16)} mean ${r.mean.toFixed(2).padStart(5)}  off ${(r.off * 100).toFixed(2).padStart(5)}%  shift ${r.dx},${r.dy}${r.ok ? '' : '  FAIL'}`);
+  for (const host of hosts) {
+    const mine = rows.filter((r) => r.host === host);
+    if (mine.length) console.log(`svg parity ${host}: ${mine.length} fixtures, mean |Δ| ${(mine.reduce((a, r) => a + r.mean, 0) / mine.length).toFixed(2)}/255, worst ${Math.max(...mine.map((r) => r.mean)).toFixed(2)}; pixels off by > ${BAND}: mean ${(100 * mine.reduce((a, r) => a + r.off, 0) / mine.length).toFixed(2)}%, worst ${(100 * Math.max(...mine.map((r) => r.off))).toFixed(2)}%`);
+  }
+  console.log(`svg parity: crops in ${dir}`);
+}

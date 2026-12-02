@@ -1,0 +1,181 @@
+# Launcher on Exact: build plan
+
+Goal: a native macOS launcher, built on Exact, that behaves like Offlane's Electron
+launcher (`reference/offlane-launcher/`), **without Offlane's tools**. Each step is
+small, ends with tests, and is verified as far as the cloud can. The Mac build runs
+on CI once per batch.
+
+Left out (needs the tools, or comes later): opening or running tools, files held
+for tools, dropping files to run a tool, job cards and run progress, quick
+conversions, Download Video from a copied link, recent outputs, "Back" to a
+tool's page, AI.
+
+Each step lists **Build**, then **Done when**. `[mac]` marks checks only the CI
+Mac build can make. `[owner]` marks checks for the owner's hands, which go to
+"Owner checks" below.
+
+## Batches
+
+| Batch | Steps |
+|---|---|
+| 1 | E0.1–E0.5 (foundations and the riskiest unknowns) |
+| 2 | E1.1–E1.4 (search core) |
+| 3 | E2.1–E2.3, E3.1–E3.3 (actions, settings, apps) |
+| 4 | E4.1–E4.3, E5.1–E5.4 (files, views) |
+| 5 | E6.1–E6.2, E7.1–E7.3 (background, clipboard history) |
+| 6 | E8.1–E8.3, E9.1–E9.2 (native: paste and selection, snippets and scripts) |
+
+Run one batch per session, in order. After each, the owner tests the Mac build.
+
+## E0: Foundations
+
+**E0.1 Bootstrap and a green Mac build.** Wait for the bootstrap. Set `app.json`'s
+name ("Offlane Launcher"), keep the bundle id. Make the window a plain
+search-field screen in place of the starter's.
+Done when: `contract build` is clean, `test web` and `test linux` pass, and the
+`mac` workflow is green with an artifact. [mac]
+
+**E0.2 Panel window spike.** Find out how to show a floating, non-activating panel
+(over full-screen apps, on every Space) from app code, not only from a link
+press: `windowKind="panel"`, `second-window`, `floating-window`, window commands.
+Write what works, and what doesn't, under "Exact findings". If Exact can't do
+it, decide between (a) the app's main window styled as a panel (always on top,
+`hideWindow()` on blur) and (b) an access hatch on the window. Pick the option
+closest to Offlane's panel (`reference/offlane-launcher/main/window.ts`).
+Done when: the chosen panel opens and hides from an action, with a test
+`on macos`. [mac] Owner: floats over a full-screen app, on another Space. [owner]
+
+**E0.3 Global hotkey.** `@exact/global-shortcuts`, default ⌥Space, toggles the
+panel. Esc hides it, and so does clicking another app.
+Done when: an agent `tap` of the shortcut shows it, and a second hides it
+(`on macos`). [mac] Owner: works from inside other apps. [owner]
+
+**E0.4 Menu bar and keep running.** A status item opens the panel, with a menu
+holding Open Launcher, Settings… and Quit. Use `keepRunning`. The app has no
+Dock icon if Exact allows it (`LSUIElement`/activation policy); record the answer.
+Done when: the menu items work under the agent. [mac]
+
+**E0.5 Look.** A search field on top, a results list below, a footer showing the
+selected row's action and ⌘K. Use the system's materials and colours (no
+literal colours), and follow `reference/offlane-launcher/renderer/launcher.css`
+for sizes. Light and dark both work.
+Done when: screenshots on web and Linux look right. Mac screenshot: CI
+`agent macos "screenshot …"` uploaded with the run, if possible. [mac]
+
+## E1: Search core
+
+**E1.1 Items and providers.** The item shape (id, title, subtitle, icon, kind,
+keywords, actions), plus a provider interface in `app.ts`. Built-in commands:
+Open Settings, Quit, About.
+
+**E1.2 Ranking.** Port `shared/rank.ts`, `normalize.ts`, `query.ts` and
+`frecency.ts`, keeping their test cases as `app.test.contract` tests or as a
+`bun test` file beside `app.ts`. fuzzysort is pure JS: check that it runs on Hermes.
+
+**E1.3 Keyboard.** ↑/↓ and ⌃N/⌃P move the selection, ↵ runs it, ⌘1–⌘9 run a row,
+and typing always goes to the field. Follow `reference/.../renderer/keys.ts`.
+
+**E1.4 Store.** SQLite (`sqlite.open app:/data/launcher.db`) for usage and
+settings. Empty-query suggestions come from frecency (`shared/suggestions.ts`).
+Done when (E1): tests cover ranking order, keys and suggestions on web and Linux.
+
+## E2: Actions and settings
+
+**E2.1 Action panel.** ⌘K lists the selected row's actions, each with its shortcut
+(`shared/actionPanel.ts`).
+
+**E2.2 Settings window.** Its own window, opened from the menu and with ⌘,
+(`settings-window` recipe). It holds the hotkey recorder (`checkGlobalShortcut`)
+and Open at Login (E6.1).
+
+**E2.3 Aliases and per-item hotkeys** (`shared/bindings.ts`).
+
+## E3: Apps
+
+**E3.1 App index.** List `.app` bundles in /Applications, /System/Applications and
+~/Applications (`fs.read` native lines), with names from Info.plist where they
+can be read. Refresh on demand.
+
+**E3.2 Icons.** A Swift module (`modules/apple/`) renders each app's icon to a
+PNG in `app:/cache/icons/` (NSWorkspace). Rows show it.
+
+**E3.3 Launch.** Open an app (Swift NSWorkspace, or `process.spawn /usr/bin/open`).
+Done when: tests use a fake app folder, and on the Mac a test opens a system app. [mac]
+
+## E4: Files
+
+**E4.1 File search.** Spotlight through `/usr/bin/mdfind` (`@exact/child-process`),
+debounced and cancelled when the query changes (`main/providers/files.ts`).
+
+**E4.2 File actions.** Open, Reveal in Finder, Copy Path, Quick Look
+(`qlmanage -p` or Swift), Move to Trash with confirmation.
+
+**E4.3 Finder selection.** Show the current Finder selection as items (AppleScript
+through `osascript`, as `main/launcher/finder.ts` does). [owner]
+
+## E5: Views and quick wins
+
+**E5.1 View stack.** Push and pop list, detail and form views inside the panel
+(`renderer/views/`).
+
+**E5.2 Calculator.** Maths, units, times and dates (`shared/calc/`). mathjs on
+Hermes: check it. The result row copies the answer.
+
+**E5.3 Quicklinks** with the template engine (`shared/quicklinks*.ts`,
+`template.ts`).
+
+**E5.4 System commands.** Sleep, Lock, Empty Trash, Restart and so on, each
+confirmed (`shared/systemCommands.ts`). [owner]
+
+## E6: Background
+
+**E6.1 Open at Login** (`@exact/login-item`). [owner]
+
+**E6.2 Timers** with notifications (`shared/timers.ts`, `@exact/notifications`).
+Check that a timer firing while the panel is hidden still notifies: Exact's
+wake rules may differ from Electron's. [owner]
+
+## E7: Clipboard history (opt-in)
+
+**E7.1 Watcher.** A Swift module polls `NSPasteboard.changeCount` and skips
+concealed and transient types, as `main/launcher/features/clipboard/` does.
+
+**E7.2 Store.** Encrypted SQLite rows: AES-GCM through `crypto.subtle`, with the
+key kept by `secret.keep`. Retention follows the settings.
+
+**E7.3 View.** Search, preview, paste and copy, plus delete and clear.
+
+## E8: Native
+
+**E8.1 Frontmost app and window** (Swift, from `native_modules/launcher_native.mm`).
+
+**E8.2 Paste into the previous app.** Hide, reactivate the previous app, and post
+⌘V. This needs Accessibility, so add a permission row that opens System Settings.
+[owner]
+
+**E8.3 Selected text** through AX, with a ⌘C fallback (`main/launcher/selection.ts`).
+[owner]
+
+## E9: Snippets and scripts
+
+**E9.1 Snippets**: insert with placeholders (`shared/snippets.ts`).
+
+**E9.2 Script commands**: run the user's scripts from a chosen folder through
+`@exact/child-process`, with their metadata (`shared/scripts.ts`).
+
+---
+
+## Exact findings
+
+(Each batch adds what Exact could and couldn't do, and every workaround.)
+
+- Setup, 2 Dec 2026: Exact's Mac host needs Xcode 27 (macOS 27 SDK, Swift 6.4).
+  Xcode 26.x fails in `ExactDragOut/DragRich.swift`, so `mac.yml` runs on GitHub's
+  `xcode-27` image. A cold Mac run takes about 38 minutes: bootstrap, `test macos`,
+  then an ad-hoc-signed release .app of about 10 MB. A cold Linux bootstrap takes
+  about 32 minutes and uses about 9.5 GB (toolchains plus both `target/` folders).
+  The starter app's tests passed on web, Linux and macOS.
+
+## Owner checks
+
+(Each batch adds the checks that need the owner at the Mac, as one checklist.)

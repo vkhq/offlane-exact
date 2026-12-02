@@ -1,0 +1,23 @@
+[package]
+name = "update-lab-apple"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[lib]
+crate-type = ["rlib"]
+test = false
+bench = false
+
+[dependencies]
+ibex2-sqlite = { path = "../../../vendor/ibex/crates/ibex2-sqlite" }
+exact-logic = { path = "../../../logic" }
+update-lab-data = { path = "../data" }
+exact-apple = { path = "../../../host/apple" }
+exact-js = { path = "../../../js" }
+
+[build-dependencies]
+update-lab-data = { path = "../data" }
+exact-js-bake = { path = "../../../js/bake" }

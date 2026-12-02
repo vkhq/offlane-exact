@@ -1,0 +1,666 @@
+//! `@exact/notifications` (LLP 1133.004 stage 1), the real package linked
+//! into the app's `node_modules` as a `file:` dependency installs it: its
+//! sends are statements, its click an event on the root, and under the agent
+//! its declared substitute lists posts, keeps the app's badge and holds the
+//! permission ticket; without the `device.notifications` grant a post is
+//! refused before any module sees it.
+
+use crate::source::{boxed, Source};
+use exact_runner::{agent, Runner, Value};
+use std::path::PathBuf;
+
+struct App(PathBuf);
+impl App {
+    fn new(name: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("exact-notify-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(path.join("node_modules/@exact")).unwrap();
+        let package =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/notifications");
+        std::os::unix::fs::symlink(
+            package.canonicalize().unwrap(),
+            path.join("node_modules/@exact/notifications"),
+        )
+        .unwrap();
+        Self(path.canonicalize().unwrap())
+    }
+    fn compile(&self, body: &str) -> Result<exact_plan::Plan, Vec<contract::CompileError>> {
+        let path = self.0.join("app.contract");
+        std::fs::write(&path, format!("{HEAD}{body}")).unwrap();
+        contract::compile_path_all(&path, false).map(|(plan, _)| plan)
+    }
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const HEAD: &str = "use showNotification, closeNotification, setAppBadge, clearAppBadge, notificationStatus, requestNotificationPermission, notificationclick, notificationshow, NotificationStatus, NotificationEvent from \"@exact/notifications\"\n";
+
+const APP: &str = r#"component App
+  state opened = ""
+  state arrived = ""
+  action shown(tag: string, e: NotificationEvent)
+    arrived = `${tag} ${e.title}`
+    send asked = requestNotificationPermission()
+  resource status = notificationStatus() as shape NotificationStatus
+  mutation asked as shape NotificationStatus
+  action clicked(tag: string, e: NotificationEvent)
+    match e.data
+      case some(d)
+        opened = `${tag} ${d}`
+      case none
+        opened = tag
+  action post
+    showNotification(title="Build finished", body="t3", tag="thread-3", silent=true, data="/thread/3")
+  action again
+    showNotification(title="Build finished again", tag="thread-3", data="/thread/3")
+  action later
+    showNotification(title="Stretch", tag="stretch", showTrigger=1800000000000)
+  action timed(tag: string, title: string, at: number)
+    showNotification(title=title, tag=tag, showTrigger=at)
+  action route
+    showNotification(title="Inbox", tag="inbox", navigate="/inbox")
+  action close
+    closeNotification(tag="thread-3")
+  action count
+    setAppBadge(contents=3)
+  action flag
+    setAppBadge()
+  action zero
+    setAppBadge(contents=0)
+  action badgeOf(n: number)
+    setAppBadge(contents=n)
+  action clear
+    clearAppBadge()
+  action ask
+    send asked = requestNotificationPermission()
+  view
+    column notificationclick=clicked notificationshow=shown
+      text status.state
+      text opened
+"#;
+
+struct Grants(&'static str);
+impl exact_runner::DataSource for Grants {
+    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, exact_runner::DataError> {
+        Err(exact_runner::DataError::UnknownSource(source.into()))
+    }
+    fn grants(&self) -> &str {
+        self.0
+    }
+}
+
+const GRANTED: &str = "device.notifications purpose.notifications\n";
+
+fn boot(grants: &'static str) -> (App, Runner<Source>) {
+    boot_app(grants, APP)
+}
+
+fn boot_app(grants: &'static str, body: &str) -> (App, Runner<Source>) {
+    let app = App::new("runner");
+    let plan = app.compile(body).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut r = Runner::boot(
+        plan,
+        boxed(Grants(grants)),
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    // The package has no implementation on Linux or Windows; the status is
+    // asked again for the target.
+    r.set_module_target("macos");
+    let at = r.now_ms();
+    r.advance(at).unwrap();
+    r.apply_announced();
+    (app, r)
+}
+
+fn state(r: &Runner<Source>) -> serde_json::Value {
+    serde_json::from_str(&agent::handle(r, r#"{"op":"state"}"#)).unwrap()
+}
+
+fn logs(r: &Runner<Source>) -> String {
+    agent::handle(r, r#"{"op":"logs"}"#)
+}
+
+fn tap(r: &mut Runner<Source>, ticket: u64, choice: Option<&str>) -> String {
+    let choice = choice
+        .map(|c| format!(r#","choice":"{c}""#))
+        .unwrap_or_default();
+    agent::answer(r, &format!(r#"{{"op":"tap","ticket":{ticket}{choice}}}"#))
+        .unwrap()
+        .0
+}
+
+fn permission(r: &Runner<Source>) -> u64 {
+    (r.device_holds().iter())
+        .find(|h| h.capability == "permission")
+        .unwrap_or_else(|| panic!("no permission ticket: {}", logs(r)))
+        .ticket
+}
+
+#[test]
+fn the_package_compiles_its_sends_as_statements_and_its_click_as_a_root_event() {
+    let app = App::new("compile");
+    let plan = app.compile(APP).unwrap_or_else(|e| panic!("{e:?}"));
+    let events: Vec<String> = (plan.module_events.iter())
+        .map(|e| {
+            format!(
+                "{}.{} {}",
+                plan.str(e.extension),
+                plan.str(e.declared),
+                e.hold
+            )
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "notifications.notificationclick 16",
+            "notifications.notificationshow 16"
+        ]
+    );
+    let refused = |body: &str| -> Vec<String> {
+        let app = App::new("refused");
+        match app.compile(body) {
+            Ok(_) => panic!("compiled:\n{body}"),
+            Err(all) => all
+                .into_iter()
+                .map(|e| format!("{} {}", e.id, e.message))
+                .collect(),
+        }
+    };
+    let go = |call: &str| {
+        format!("component App\n  action go\n    {call}\n  view\n    button press=go\n      text \"go\"\n")
+    };
+    for (call, want) in [
+        (
+            "closeNotification(\"stretch\")",
+            "contract-module-positional",
+        ),
+        ("showNotification(body=\"Five minutes\")", "needs `title=…`"),
+        (
+            "showNotification(title=\"Stretch\", showTrigger=\"7:30\")",
+            "type-",
+        ),
+        (
+            "showNotification(title=\"Stretch\", apple.interruptionLevel=\"loud\")",
+            "contract-module-argument",
+        ),
+        (
+            r#"showNotification(title="Fern", android.group=3)"#,
+            "android.group",
+        ),
+        (
+            r#"showNotification(title="Fern", android.group="")"#,
+            "android.group",
+        ),
+        (
+            r#"showNotification(title="Trip", android.groupSummary=false)"#,
+            "android.groupSummary requires android.group",
+        ),
+        (
+            r#"showNotification(title="Trip", android.group="trip", android.groupSummary="yes")"#,
+            "android.groupSummary",
+        ),
+        (
+            r#"showNotification(title="Trip", android.groupAlertBehavior="children")"#,
+            "no word `groupAlertBehavior`",
+        ),
+    ] {
+        let all = refused(&go(call));
+        assert!(all.iter().any(|e| e.contains(want)), "{call}: {all:?}");
+    }
+}
+
+#[test]
+fn android_groups_follow_the_tag_and_only_delivered_children_close_with_the_summary() {
+    let app = r#"component App
+  action post(tag: string, group: string, summary: bool, at: number)
+    showNotification(title=tag, tag=tag, android.group=group, android.groupSummary=summary, showTrigger=at)
+  action close(tag: string)
+    closeNotification(tag=tag)
+  action quiet
+    showNotification(title="Quiet", tag="quiet", silent=true)
+  view
+    text "Field trip"
+"#;
+    let (_app, mut r) = boot_app(GRANTED, app);
+    r.set_module_target("android");
+    r.set_time(0.0, 0.0).unwrap();
+    r.extension_agent(r#"{"op":"prefer","permission":{"notifications":"granted"}}"#)
+        .unwrap()
+        .1
+        .unwrap();
+    let post = |r: &mut Runner<Source>, tag, group, summary, at| {
+        r.act(
+            "post",
+            vec![
+                Value::str(tag),
+                Value::str(group),
+                Value::Bool(summary),
+                Value::Number(at),
+            ],
+        )
+        .unwrap();
+    };
+    post(&mut r, "fern", "", false, 0.0);
+    assert!(logs(&r).contains("android.group must be a non-empty string"));
+    assert_eq!(state(&r)["notifications"], serde_json::json!([]));
+    r.act("quiet", vec![]).unwrap();
+    post(&mut r, "fern", "field-trip", false, 0.0);
+    post(&mut r, "fern", "field-trip", false, 0.0);
+    post(&mut r, "summary", "field-trip", true, 0.0);
+    post(&mut r, "moss", "field-trip", false, 1000.0);
+    let items = |r: &Runner<Source>| state(r)["notifications"].as_array().unwrap().clone();
+    let before = items(&r);
+    assert_eq!(before.len(), 4);
+    assert_eq!(before[0]["android"]["group"], "silent");
+    assert_eq!(before[1]["android"]["groupSummary"], false);
+    assert_eq!(before[2]["android"]["groupSummary"], true);
+    assert_eq!(before[3]["delivered"], false);
+    post(&mut r, "summary", "next-trip", true, 500.0);
+    assert_eq!(
+        items(&r).len(),
+        5,
+        "the alarm leaves the posted summary active"
+    );
+    r.act("close", vec![Value::str("summary")]).unwrap();
+    r.advance(1000.0).unwrap();
+    let after = items(&r);
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[1]["tag"], "moss");
+    assert_eq!(after[1]["android"]["group"], "field-trip");
+    assert_eq!(after[1]["delivered"], true);
+    post(&mut r, "summary", "field-trip", true, 0.0);
+    post(&mut r, "summary", "next-trip", true, 2000.0);
+    r.advance(2000.0).unwrap();
+    let moved = items(&r);
+    assert_eq!(
+        moved.len(),
+        2,
+        "moving the summary dismisses its old children"
+    );
+    assert_eq!(moved[1]["android"]["group"], "next-trip");
+    post(&mut r, "leaf", "next-trip", false, 0.0);
+    let summary = moved[1]["ref"].as_u64().unwrap();
+    assert!(tap(&mut r, summary, None).contains("notificationclick"));
+    assert_eq!(
+        items(&r).len(),
+        1,
+        "tapping the summary also dismisses its posted child"
+    );
+    for (words, name) in [
+        (serde_json::json!({"group": null}), "android.group"),
+        (
+            serde_json::json!({"group": "trip", "groupSummary": 1}),
+            "android.groupSummary",
+        ),
+        (
+            serde_json::json!({"groupAlertBehavior": 2}),
+            "android.groupAlertBehavior",
+        ),
+    ] {
+        let body = serde_json::json!({ "extension": "notifications", "send": "showNotification",
+            "args": { "title": "Trip", "android": words } });
+        let request = exact_runner::Request::native(body.to_string().into_bytes());
+        let exact_runner::Dispatch::Run(exact_runner::Work::Now(work)) = r.native_work(&request)
+        else {
+            panic!("invalid words must be refused immediately");
+        };
+        let exact_runner::Outcome::Response(response) = work() else {
+            panic!("expected a refusal")
+        };
+        let refusal: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(refusal["error"], "TypeError");
+        assert!(
+            refusal["message"].as_str().unwrap().contains(name),
+            "{refusal}"
+        );
+    }
+    r.set_module_target("ios");
+    post(&mut r, "ordinary", "", false, 0.0);
+    assert_eq!(items(&r).last().unwrap()["tag"], "ordinary");
+}
+
+/// §7 under the agent: the post waits on the permission ticket, then is
+/// listed with what it wrote; a tag replaces; `closeNotification` takes it
+/// away; the badge is a number, a flag or none; `tap @ref` raises
+/// `notificationclick` with the tag and `data`, or opens `navigate`; a post
+/// for later is not delivered until the clock passes it.
+#[test]
+fn the_substitute_lists_posts_holds_the_badge_and_taps_a_click() {
+    let (_app, mut r) = boot(GRANTED);
+    assert_eq!(state(&r)["notifications"], serde_json::json!([]));
+    r.act("post", Vec::new()).unwrap();
+    let ticket = permission(&r);
+    assert!(tap(&mut r, ticket, Some("allow")).contains("allow"));
+    let listed = state(&r)["notifications"].clone();
+    assert_eq!(listed[0]["title"], "Build finished", "{listed}");
+    assert_eq!(
+        (listed[0]["silent"].clone(), listed[0]["data"].clone()),
+        (serde_json::json!(true), serde_json::json!("/thread/3"))
+    );
+    assert_eq!(listed[0]["delivered"], true);
+    r.act("again", Vec::new()).unwrap();
+    let again = state(&r)["notifications"].clone();
+    assert_eq!(
+        again.as_array().map(Vec::len),
+        Some(1),
+        "a tag replaces: {again}"
+    );
+    assert_eq!(again[0]["title"], "Build finished again");
+    r.act("close", Vec::new()).unwrap();
+    assert_eq!(state(&r)["notifications"], serde_json::json!([]));
+    for (action, badge) in [
+        ("count", serde_json::json!(3)),
+        ("flag", serde_json::json!("flag")),
+        ("zero", serde_json::Value::Null),
+        ("count", serde_json::json!(3)),
+        ("clear", serde_json::Value::Null),
+    ] {
+        r.act(action, Vec::new()).unwrap();
+        assert_eq!(state(&r)["badge"], badge, "{action}");
+    }
+    r.act("post", Vec::new()).unwrap();
+    let reference = state(&r)["notifications"][0]["ref"].as_u64().unwrap();
+    assert!(tap(&mut r, reference, None).contains("notificationclick"));
+    r.apply_announced();
+    assert!(
+        format!("{:?}", r.slot("opened")).contains("thread-3 /thread/3"),
+        "{}",
+        logs(&r)
+    );
+    r.act("route", Vec::new()).unwrap();
+    let inbox = state(&r)["notifications"][0]["ref"].as_u64().unwrap();
+    assert!(tap(&mut r, inbox, None).contains(r#""navigate":"/inbox""#));
+    r.act("later", Vec::new()).unwrap();
+    let later = state(&r)["notifications"][0].clone();
+    assert_eq!(later["delivered"], false, "{later}");
+    assert!(tap(&mut r, later["ref"].as_u64().unwrap(), None).contains("not delivered yet"));
+    r.act("ask", Vec::new()).unwrap();
+    assert!(
+        format!("{:?}", r.slot("asked")).contains("granted"),
+        "{}",
+        logs(&r)
+    );
+}
+
+#[test]
+fn a_presentation_obeys_event_order_and_the_clock_stops_on_an_earlier_request() {
+    let app = APP.replace(
+        "    match e.data",
+        "    showNotification(title=tag, tag=tag)\n    match e.data",
+    );
+    let (_app, mut r) = boot_app(GRANTED, &app);
+    r.set_time(1_799_999_995_000.0, 0.0).unwrap();
+    let prefer = |r: &mut Runner<Source>, permission| {
+        r.extension_agent(&format!(
+            r#"{{"op":"prefer","permission":{{"notifications":"{permission}"}}}}"#
+        ))
+        .unwrap()
+        .1
+        .unwrap();
+    };
+    let click = |r: &mut Runner<Source>, tag| {
+        let args = serde_json::json!([tag, {"tag":tag,"title":tag,"data":null,"body":null}]);
+        r.raise_module_event(
+            "notifications",
+            "notificationclick",
+            &args.to_string(),
+            exact_runner::CallOrigin::App,
+        )
+        .unwrap();
+    };
+    prefer(&mut r, "granted");
+    click(&mut r, "first");
+    r.apply_announced();
+    click(&mut r, "second");
+    r.apply_announced();
+    let journal = logs(&r);
+    let handlers: Vec<_> = journal
+        .split("heard by ")
+        .skip(1)
+        .map(|line| line.split('"').next().unwrap())
+        .collect();
+    assert_eq!(handlers, ["clicked", "shown", "clicked"]);
+    r.apply_announced();
+    r.act("later", vec![]).unwrap();
+    prefer(&mut r, "prompt");
+    click(&mut r, "third");
+    let jump = r.advance_until_request(5000.0);
+    assert!(jump.stopped_on_request);
+    assert_eq!(jump.now_ms, 0.0);
+    assert_eq!(state(&r)["slots"]["arrived"], "second second");
+    r.advance(5000.0).unwrap();
+    assert_eq!(state(&r)["slots"]["arrived"], "stretch Stretch");
+}
+
+#[test]
+fn replacing_or_closing_a_pending_reminder_withdraws_its_show() {
+    let (_app, mut r) = boot(GRANTED);
+    r.set_time(0.0, 0.0).unwrap();
+    r.extension_agent(r#"{"op":"prefer","permission":{"notifications":"granted"}}"#)
+        .unwrap()
+        .1
+        .unwrap();
+    for (tag, title, at) in [
+        ("thread-3", "Closed", 5000.0),
+        ("lab", "Old", 5000.0),
+        ("lab", "New", 6000.0),
+    ] {
+        r.act(
+            "timed",
+            vec![Value::str(tag), Value::str(title), Value::Number(at)],
+        )
+        .unwrap();
+    }
+    r.act("close", vec![]).unwrap();
+    r.advance(5000.0).unwrap();
+    assert_eq!(state(&r)["slots"]["arrived"], "");
+    r.advance(6000.0).unwrap();
+    assert_eq!(state(&r)["slots"]["arrived"], "lab New");
+}
+
+#[test]
+fn the_clock_presents_a_visible_reminder_once_with_device_authority() {
+    let (_app, mut r) = boot(GRANTED);
+    r.set_time(1_799_999_995_000.0, 0.0).unwrap();
+    r.act("later", vec![]).unwrap();
+    let ticket = permission(&r);
+    tap(&mut r, ticket, Some("allow"));
+    r.extension_agent(r#"{"op":"prefer","permission":{"notifications":"prompt"}}"#)
+        .unwrap()
+        .1
+        .unwrap();
+    r.advance(4999.0).unwrap();
+    assert_eq!(state(&r)["slots"]["arrived"], "");
+    r.advance(5000.0).unwrap();
+    assert_eq!(state(&r)["slots"]["arrived"], "stretch Stretch");
+    r.advance(6000.0).unwrap();
+    let journal = logs(&r);
+    assert_eq!(
+        journal.matches("notificationshow: heard by shown").count(),
+        1,
+        "{journal}"
+    );
+    assert!(
+        journal.contains("person-required (device origin)"),
+        "{journal}"
+    );
+    assert!(r.device_holds().is_empty());
+}
+
+/// The grant rule moved into the package's admission: without
+/// `device.notifications` a post is refused before any module sees it, and
+/// the badge, which needs no grant, is set.
+#[test]
+fn without_the_grant_a_post_is_refused_and_the_badge_is_not() {
+    let (_app, mut r) = boot("");
+    r.act("post", Vec::new()).unwrap();
+    assert!(r.device_holds().is_empty());
+    assert!(
+        logs(&r).contains(
+            "notifications.showNotification: refused, grant-missing (device.notifications)"
+        ),
+        "{}",
+        logs(&r)
+    );
+    r.act("count", Vec::new()).unwrap();
+    assert_eq!(state(&r)["badge"], 3);
+}
+
+/// D1's `[EnforceRange] unsigned long long`: a negative count refuses
+/// `TypeError` (the declaration's `checks`) and leaves the badge.
+#[test]
+fn a_negative_badge_count_is_refused() {
+    let (_app, mut r) = boot(GRANTED);
+    r.act("count", Vec::new()).unwrap();
+    r.act("badgeOf", vec![Value::Number(-1.0)]).unwrap();
+    assert_eq!(state(&r)["badge"], 3, "a refusal leaves the badge");
+    assert!(
+        logs(&r).contains("setAppBadge: refused: TypeError"),
+        "{}",
+        logs(&r)
+    );
+}
+
+/// §8: on a target the package does not implement (Linux, the terminal,
+/// Android, Windows, tvOS) its sends are refused, journaled, and the status
+/// reads unavailable, under the agent as outside it.
+#[test]
+fn a_target_with_no_implementation_refuses_and_reads_unavailable() {
+    let (_app, mut r) = boot(GRANTED);
+    r.set_module_target("linux");
+    // The status is asked again for the new target.
+    let at = r.now_ms();
+    r.advance(at).unwrap();
+    r.apply_announced();
+    r.act("post", Vec::new()).unwrap();
+    r.act("count", Vec::new()).unwrap();
+    assert!(r.device_holds().is_empty());
+    let s = state(&r);
+    assert_eq!(
+        (s["notifications"].clone(), s["badge"].clone()),
+        (serde_json::json!([]), serde_json::Value::Null)
+    );
+    assert_eq!(s["resources"]["status"]["available"], false, "{s}");
+    let journal = logs(&r);
+    for line in [
+        "showNotification: refused: NotSupportedError",
+        "setAppBadge: refused: NotSupportedError",
+    ] {
+        assert!(journal.contains(line), "{line} in {journal}");
+    }
+}
+
+/// A package only data code calls (issue 20261030): `app.ts` reaches a file
+/// that imports `@exact/notifications`, and no Contract file names it. The
+/// package is in the plan as a `use` would put it, so under the agent its
+/// permission is preferred and data code's post is listed. Without the
+/// import it is not in the plan.
+#[test]
+fn a_package_only_data_code_imports_is_in_the_plan() {
+    let app = App::new("data");
+    let contract = app.0.join("app.contract");
+    std::fs::write(&contract, "component App\n  view\n    text \"t3\"\n").unwrap();
+    std::fs::create_dir_all(app.0.join("src/shell")).unwrap();
+    std::fs::write(
+        app.0.join("app.ts"),
+        "import type { Answer } from './app.contract.d.ts';\nimport { notify } from './src/shell/shell-notify.js';\n",
+    )
+    .unwrap();
+    let compile = || {
+        contract::compile_path_all(&contract, false)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .0
+    };
+    let extensions = |plan: &exact_plan::Plan| {
+        let mut all: Vec<String> = (plan.modules.iter())
+            .map(|m| plan.str(m.extension).to_owned())
+            .collect();
+        all.dedup();
+        all
+    };
+    assert!(
+        extensions(&compile()).is_empty(),
+        "no file imports the package yet"
+    );
+    std::fs::write(
+        app.0.join("src/shell/shell-notify.ts"),
+        "// import { never } from '@exact/clipboard';\nimport { showNotification } from '@exact/notifications';\nexport const notify = () => showNotification({ title: 'Thread 3 is done' });\n",
+    )
+    .unwrap();
+    assert_eq!(extensions(&compile()), ["notifications"]);
+    let mut r = Runner::boot(
+        compile(),
+        boxed(Grants(GRANTED)),
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    r.set_module_target("macos");
+    let granted = r#"{"op":"prefer","permission":{"notifications":"granted"}}"#;
+    r.extension_agent(granted).unwrap().1.unwrap();
+    let body = r#"{"extension":"notifications","send":"showNotification","args":{"title":"Thread 3 is done"}}"#;
+    let request = exact_runner::Request::native(body.as_bytes().to_vec());
+    let exact_runner::Dispatch::Run(work) = r.native_work(&request) else {
+        panic!("a module call is work: {}", logs(&r));
+    };
+    let outcome = match work {
+        exact_runner::Work::HttpResponse(_) => panic!("HTTP fixtures require the HTTP executor"),
+        exact_runner::Work::Now(work) => work(),
+        exact_runner::Work::Later(work) => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            work(exact_runner::Reply::new(move |o| tx.send(o).unwrap()));
+            rx.recv().unwrap()
+        }
+    };
+    assert!(
+        matches!(outcome, exact_runner::Outcome::Response(_)),
+        "{outcome:?}: {}",
+        logs(&r)
+    );
+    r.apply_announced();
+    let listed = state(&r)["notifications"].clone();
+    assert_eq!(
+        listed[0]["title"],
+        "Thread 3 is done",
+        "{listed}: {}",
+        logs(&r)
+    );
+}
+
+#[test]
+fn a_reminder_cannot_be_tapped_at_a_request_boundary_before_its_show() {
+    let app = APP.replace(
+        "  view\n",
+        "  task first mount\n    after(5000, ask)\n  view\n",
+    );
+    let (_app, mut r) = boot_app(GRANTED, &app);
+    r.set_time(1_799_999_995_000.0, 0.0).unwrap();
+    r.extension_agent(r#"{"op":"prefer","permission":{"notifications":"granted"}}"#)
+        .unwrap()
+        .1
+        .unwrap();
+    r.act("later", vec![]).unwrap();
+    r.extension_agent(r#"{"op":"prefer","permission":{"notifications":"prompt"}}"#)
+        .unwrap()
+        .1
+        .unwrap();
+    let jump = r.advance_until_request(5000.0);
+    assert!(jump.stopped_on_request);
+    let entry = &state(&r)["notifications"][0];
+    assert_eq!(entry["delivered"], false);
+    assert!(tap(&mut r, entry["ref"].as_u64().unwrap(), None).contains("not delivered yet"));
+    r.advance(5000.0).unwrap();
+    assert_eq!(state(&r)["slots"]["arrived"], "stretch Stretch");
+    assert_eq!(state(&r)["notifications"][0]["delivered"], true);
+}

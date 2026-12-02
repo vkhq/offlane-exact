@@ -1,0 +1,36 @@
+{
+  "$schema": "../../scripts/app.schema.json",
+  "name": "Select walk fixture",
+  "short_name": "Select walk",
+  "id": "com.exact.select-walk-fixture",
+  "start_url": "/",
+  "display": "standalone",
+  "app": {
+    "id": "com.exact.select-walk-fixture",
+    "name": "Select walk fixture"
+  },
+  "host": {
+    "ios": {
+      "minimumOS": "17.0",
+      "deviceFamily": [
+        "iphone",
+        "ipad"
+      ]
+    },
+    "macos": {
+      "minimumOS": "14.0",
+      "window": {
+        "width": 402,
+        "height": 700,
+        "minWidth": 320,
+        "minHeight": 420
+      }
+    }
+  },
+  "deploy": {
+    "store": {
+      "ios": "0"
+    }
+  },
+  "rust": { "data": { "crate": "select-walk-fixture-data", "type": "select_walk_fixture_data::Fixture", "source": "select_walk_fixture_data::Fixture" } }
+}

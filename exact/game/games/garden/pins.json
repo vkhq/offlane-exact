@@ -1,0 +1,31 @@
+{
+  "ticks": {
+    "0": "0x6e544c4bb30d8026",
+    "5136": "0xe6738b6bed4fa204"
+  },
+  "saves": {
+    "continuation": "277f8bd2e951ff3d67a55484200bfbbc9664b777415c72c8fad03a780fe4c11c",
+    "market": "1b56322477cef3fb0327762907a7a25a61fdb39d037844b5e77f803f31c9babf",
+    "recovery": "f9d966a00cf8e4e3f4b770b56e80f990d137551ad810a476b6693b6293807917",
+    "watering": "c80cd3544ff29778c7b531bff6aa60b0eabdd3fc762f4877b54e84473ce2f8f8",
+    "compost": "46d9265e1cbd7689c3317471b7b881a5009cc5a2786f32f69ad7964c4902d048"
+  },
+  "hosts": [
+    "linux",
+    "web"
+  ],
+  "modes": [
+    "0",
+    "1",
+    "fresh-game"
+  ],
+  "profiles": [
+    "gpu-dev"
+  ],
+  "inputs": "e293cd11377e924cf58386fa3bab5908990294c7d5570b1e811106415f4e518a",
+  "sourceInputs": "8a30cc9dbca5bf15c2ff0adfaeb00d95e3258d992255b041b4d85823c76fab0a",
+  "game": "garden",
+  "generated": "bun game/prove.mjs garden --repin --hosts 'linux,web'",
+  "at": "7b96edf883effa7dcf29d83be03d58e7849ff8bc",
+  "reason": "Restore the complete garden and adapt its models, saved state, and native text capture to the release engine"
+}
