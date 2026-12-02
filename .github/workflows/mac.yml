@@ -29,6 +29,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Cargo and Exact decide what to rebuild by file times, and a checkout gives
+      # every file a new one, so the cached builds of exact/ looked stale on every
+      # run (the compiler, then every Exact crate again: about 20 minutes). exact/
+      # only changes with EXACT_PIN, which starts a new cache anyway, so its files
+      # get one fixed old time. launcher/ keeps checkout times, so its changes rebuild.
+      - name: Backdate exact/ so cached builds of it stay fresh
+        run: find exact -exec touch -h -t 200001010000 {} +
+
       - name: Xcode and Swift
         run: |
           ls -d /Applications/Xcode* || true
