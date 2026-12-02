@@ -1,5 +1,6 @@
 import type { Answer, Result, Sources } from './app.contract.d.ts';
 import { ACTION_TITLES, collect, type LauncherItem, SOURCE_LABELS } from './search/items.ts';
+import { rank } from './search/rank.ts';
 
 export const grants = 'device.global-shortcuts';
 
@@ -17,10 +18,10 @@ export const toRow = (item: LauncherItem): Row => ({
 });
 
 const sources: Sources = {
+  // What matches, best first; with nothing typed, every item.
   results: async ([query]) => {
-    const q = query.trim().toLowerCase();
     const items = await collect(query);
-    return items.filter((item) => q === '' || item.title.toLowerCase().includes(q)).map(toRow);
+    return (query.trim() === '' ? items : rank(query, items)).map(toRow);
   },
 };
 export const answer: Answer = (source, args, store, storage, native) => sources[source](args, store, storage, native);

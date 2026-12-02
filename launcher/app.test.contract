@@ -35,6 +35,29 @@ test "each row says what it is, and the footer what ↵ does with it"
   clock data
   expect text "footer-action" == "Quit"
 
+test "ranking: a title's start beats a later word, which beats a keyword"
+  type "search" "o"
+  clock data
+  expect state rows.0.id == "command:settings"
+  type "search" "set"
+  clock data
+  expect state rows.0.id == "command:settings"
+  type "search" "exit"
+  clock data
+  expect state rows.0.id == "command:quit"
+
+test "ranking forgives missing letters and ignores accents"
+  type "search" "sttngs"
+  clock data
+  expect tree has "row-command:settings"
+  expect tree missing "row-command:quit"
+  type "search" "Préférences"
+  clock data
+  expect tree has "row-command:settings"
+  type "search" "vrsion"
+  clock data
+  expect tree has "row-command:about"
+
 test "Open Settings runs from its row; on the web it opens in place"
   tap "row-command:settings"
   clock data
