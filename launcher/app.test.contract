@@ -176,7 +176,9 @@ test "Open Settings from the panel hides it and opens Settings' own window" on m
   tap "tray"
   tap "tray-open"
   clock data
-  tap "row-command:settings"
+  type "search" "settings"
+  clock data
+  type "search" key "Enter"
   clock data
   expect state up == false
   expect state command == "settings"
@@ -228,6 +230,9 @@ test "another app taking the focus hides the panel" on macos
   expect state up == false
 
 test "the status item's Settings… opens its own window, a plain one with none of the panel's parts" on macos
+  clock +1
+  clock data
+  expect state hotkeyOn == true
   tap "tray"
   tap "tray-settings"
   clock data
