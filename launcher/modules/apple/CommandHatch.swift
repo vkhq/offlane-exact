@@ -1,9 +1,12 @@
 // The `command` hatch on Apple: what the launcher's commands need of AppKit.
-// The view marks a hidden link to Settings with hatch="command"; each time
-// its `data-runs` moves on, the command in `data-command` runs:
-//   settings  runs the app menu's ⌘, item (the status menu's Settings…, which
-//             opens or brings forward Settings' window); a hatch's click() is
-//             refused on a link with no press handler, so it is only the fallback
+// It marks two nodes. The status menu's Settings… row is an NSMenuItem: the
+// hatch keeps it, since running it is the one way to open Settings' window
+// from code (a hatch's click() is refused on a link with no press handler,
+// and an accessory app's main menu has no ⌘, item). The other is a hidden
+// node in the panel: each time its `data-runs` moves on, the command in
+// `data-command` runs:
+//   settings  runs the status menu's Settings… row, which opens (or brings
+//             forward) Settings' window
 //   about     the standard About panel, in front
 //   quit      the app quits, as its status menu's Quit does
 #if os(macOS)
@@ -12,7 +15,16 @@ import AppKit
 /// The count each hatched node last acted on, so a change of another word runs nothing.
 nonisolated(unsafe) private var acted: [ObjectIdentifier: String] = [:]
 
+/// The status menu's Settings… row, once its hatch has connected.
+nonisolated(unsafe) private weak var settingsRow: NSMenuItem?
+
 func commandHatch(_ element: ExactElement) {
+    if element.isNew { element.diagnostics.log("command: on \(String(describing: element.platform.map { type(of: $0) }))") }
+    if let row = element.platform as? NSMenuItem {
+        if element.isNew { element.diagnostics.log("command: Settings… row \(row.title)") }
+        settingsRow = row
+        return
+    }
     let id = ObjectIdentifier(element)
     let seq = element.data[.runs] ?? ""
     if element.isNew { acted[id] = seq; return }
@@ -22,11 +34,14 @@ func commandHatch(_ element: ExactElement) {
     element.diagnostics.log("command \(command)")
     switch command {
     case "settings":
-        if let (menu, index) = settingsItem(in: NSApp.mainMenu) {
+        if let row = settingsRow, let menu = row.menu, menu.index(of: row) >= 0 {
+            element.diagnostics.log("command settings: the status menu's row")
+            menu.performActionForItem(at: menu.index(of: row))
+        } else if let (menu, index) = settingsItem(in: NSApp.mainMenu) {
             element.diagnostics.log("command settings: menu item \(menu.items[index].title)")
             menu.performActionForItem(at: index)
         } else {
-            element.diagnostics.log("command settings: no ⌘, item; clicking the link")
+            element.diagnostics.log("command settings: no Settings… row (platform: \(String(describing: element.platform.map { type(of: $0) }))) and no ⌘, item; clicking the link")
             element.click()
         }
     case "about":
@@ -43,7 +58,7 @@ func commandHatchEnded(_ element: ExactElement) {
     acted[ObjectIdentifier(element)] = nil
 }
 
-/// The enabled ⌘, item in a menu or its submenus, with its index there.
+/// The ⌘, item in a menu or its submenus, with its index there.
 private func settingsItem(in menu: NSMenu?) -> (NSMenu, Int)? {
     guard let menu else { return nil }
     for (index, item) in menu.items.enumerated() {
