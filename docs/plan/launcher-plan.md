@@ -45,7 +45,8 @@ closest to Offlane's panel (`reference/offlane-launcher/main/window.ts`).
 Done when: the chosen panel opens and hides from an action, with a test
 `on macos`. [mac] Owner: floats over a full-screen app, on another Space. [owner]
 
-- [x] **E0.3 Global hotkey.** `@exact/global-shortcuts`, default ⌥Space, toggles the
+- [x] **E0.3 Global hotkey.** `@exact/global-shortcuts`, default ⌃Space (⌥Space until
+batch 2's follow-up), toggles the
 panel. Esc hides it, and so does clicking another app.
 Done when: an agent `tap` of the shortcut shows it, and a second hides it
 (`on macos`). [mac] Owner: works from inside other apps. [owner]
@@ -296,15 +297,16 @@ Batch 1 (app from run 46845829997, artifact `offlane-launcher-macos`):
 - [x] Launching shows no Dock icon and no window, only the magnifier in the menu bar.
 - [ ] **Failed:** Status menu: Open Launcher shows the panel; Settings… opens a Settings
       window; Quit Offlane Launcher quits.
-- [x] ⌥Space from inside another app shows the panel with the cursor in the
-      field; ⌥Space again hides it.
+- [x] The hotkey (then ⌥Space, now ⌃Space) from inside another app shows the
+      panel with the cursor in the field; pressed again, it hides it.
 - [x] Esc with text clears it; Esc again hides the panel.
 - [x] Clicking another app hides the panel.
 - [x] After hiding, the app you were in has the focus again.
 - [x] The panel shows over a full-screen app, and on another Space.
 - [x] It has no title bar or traffic lights, can't be dragged, and is centred.
 - [x] Light and dark look right, with the translucent popover material.
-- [x] Whether ⌥Space clashes with anything on your Mac (input sources, other apps).
+- [x] Whether the hotkey (then ⌥Space) clashes with anything on your Mac (input
+      sources, other apps). ⌃Space is checked again in batch 2's list.
 
 Owner tested 2 Dec 2026: everything passed except the status menu's Settings… or
 Quit (which one wasn't recorded). Fixed first in batch 2 (E1.0).
@@ -324,5 +326,12 @@ Batch 2 (app from run RUNID, artifact `offlane-launcher-macos`):
       ⌘2 runs the second row.
 - [ ] After using About a few times, an empty search lists it first, also after
       quitting and opening the app again.
-- [ ] ⌥Space still toggles the panel while the Settings window is open.
+- [ ] ⌃Space still toggles the panel while the Settings window is open.
+- [ ] ⌃Space (the new default; a kept ⌥Space moves to it) opens the panel from
+      inside other apps, with the cursor in the field, and hides it again. The
+      Settings window shows "Launcher hotkey ⌃Space" and "The hotkey is on."
+      If it doesn't open, ⌃Space may clash with macOS's "Select the previous
+      input source" (System Settings > Keyboard > Keyboard Shortcuts > Input
+      Sources): note whether that shortcut is on, and whether turning it off
+      lets ⌃Space through. ⌥Space no longer opens the panel.
 
