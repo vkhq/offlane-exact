@@ -14,7 +14,7 @@ Mac. The owner tests the macOS app built by CI.
 | `reference/offlane-launcher/` | Offlane's Electron launcher (main, renderer, shared), read-only. It is the behaviour to re-create, not code to import |
 | `docs/plan/launcher-plan.md` | **This** project's plan: steps E0.1 onwards, with what "done" means |
 | `scripts/` | `bootstrap.sh` (toolchains), `session-start.sh` (hook), `get-mac-build.sh` (owner's), `update-exact.sh` |
-| `.github/workflows/` | `mac.yml` builds, tests and uploads the .app; `linux.yml` re-checks the cloud setup |
+| `.github/workflows/` | `mac.yml` builds, tests (on request) and uploads the .app |
 
 ## Before building anything
 
@@ -46,14 +46,17 @@ answer most questions. These are especially relevant:
 
 ## What you can check here, and what only the Mac can
 
-The cloud is Linux. It cannot build or run the macOS app.
+**The app targets macOS only.** Don't build, test, fix or add anything for
+Exact's Linux, Windows, iOS or Android hosts. The cloud machine runs Linux, but
+it cannot build or run the macOS app, so it checks what it can:
 
 - **Here:** `bun exact.mjs contract build app.contract --json --errors-only`,
-  `bun exact.mjs test web`, `bun exact.mjs linux` then `bun exact.mjs test linux`,
-  and `bun exact.mjs agent web|linux "…" "screenshot .exact/x.png"` to look at screens.
-  Mac-only features (panel window, global shortcut, status item, login item,
-  Swift modules) answer "unsupported" on these hosts. Keep the rest of the app
-  working there. Write tests for Mac-only behaviour as `test "…" on macos`.
+  and `bun exact.mjs test web` plus `bun exact.mjs agent web "…" "screenshot .exact/x.png"`
+  for the parts that don't depend on the Mac. The web host is only a quick test
+  bench here, not a target: never change the app for the web's sake. Mac-only
+  features (panel window, global shortcut, status item, login item, Swift
+  modules) answer "unsupported" on the web. Write their tests as
+  `test "…" on macos`, which the Mac build runs.
 - **On the Mac, through CI:** push the branch, then
   `gh workflow run mac.yml --ref <branch> -f tests=true`. Watch it with
   `gh run list --workflow mac.yml --branch <branch> --limit 1` and
