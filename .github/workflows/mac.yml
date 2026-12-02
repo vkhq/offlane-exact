@@ -80,6 +80,11 @@ jobs:
             "prefer color-scheme dark" "clock settle" "screenshot ../screenshots/mac-dark.png window" \
             "type search q" "clock data" "screenshot ../screenshots/mac-typed.png window" \
             state logs
+          # Open Settings from the panel by ↵, then what the command hatch and the menus said.
+          ~/.bun-1.4.2/bin/bun exact.mjs agent macos --size 750x475 \
+            "prefer has-focus true" "tap tray" "tap tray-open" "clock data" \
+            "type search settings" "clock data" "type search key Enter" "clock data" \
+            "clock +1" "clock data" "clock +100" "clock data" state logs || true
 
       - uses: actions/upload-artifact@v4
         if: ${{ always() && inputs.tests }}
