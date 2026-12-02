@@ -59,6 +59,8 @@ bun scripts/exact.mjs setup --platform web || echo "warning: web setup failed; t
 cd "$root/launcher" || fail "no launcher/ folder"
 step "launcher: checkout link and first compile"
 bun exact.mjs --help >/dev/null
+if [ -f bun.lock ]; then bun install --frozen-lockfile || fail "bun install in launcher/"
+else bun install || fail "bun install in launcher/"; fi
 bun exact.mjs contract build app.contract --json --errors-only || fail "contract build"
 
 cat "$root/EXACT_PIN" >"$state/done"
