@@ -1,22 +1,26 @@
 import type { Answer, Result, Sources } from './app.contract.d.ts';
+import { ACTION_TITLES, collect, type LauncherItem, SOURCE_LABELS } from './search/items.ts';
 
 export const grants = 'device.global-shortcuts';
 
 type Row = Result<'results'>[number];
 
-// Placeholder rows until the item providers arrive: enough to lay out and
-// select. Each is matched on its title, case aside.
-const ROWS: Row[] = [
-  { id: 'settings', title: 'Settings', subtitle: 'Offlane Launcher', icon: 'symbol:settings', kind: 'Command', action: 'Open' },
-  { id: 'about', title: 'About Offlane Launcher', subtitle: 'Offlane Launcher', icon: 'symbol:info', kind: 'Command', action: 'Open' },
-  { id: 'quit', title: 'Quit Offlane Launcher', subtitle: 'Offlane Launcher', icon: 'symbol:close', kind: 'Command', action: 'Quit' },
-];
+/** An item as its row shows it: the footer says what ↵ does, by its first action. */
+export const toRow = (item: LauncherItem): Row => ({
+  id: item.id,
+  title: item.title,
+  subtitle: item.subtitle ?? '',
+  icon: item.icon,
+  kind: SOURCE_LABELS[item.source],
+  action: ACTION_TITLES[item.actions[0]],
+  run: item.actions[0],
+});
 
 const sources: Sources = {
-  results: ([query]): Row[] => {
+  results: async ([query]) => {
     const q = query.trim().toLowerCase();
-    return q === '' ? ROWS : ROWS.filter((r) => r.title.toLowerCase().includes(q));
+    const items = await collect(query);
+    return items.filter((item) => q === '' || item.title.toLowerCase().includes(q)).map(toRow);
   },
 };
-export const answer: Answer = (source, args, store, storage, native) =>
-  sources[source](args, store, storage, native);
+export const answer: Answer = (source, args, store, storage, native) => sources[source](args, store, storage, native);

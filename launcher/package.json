@@ -6,6 +6,7 @@
     "start": "bun exact.mjs serve dist"
   },
   "dependencies": {
-    "@exact/global-shortcuts": "file:.exact/checkout/packages/global-shortcuts"
+    "@exact/global-shortcuts": "file:.exact/checkout/packages/global-shortcuts",
+    "fuzzysort": "3.1.0"
   }
 }

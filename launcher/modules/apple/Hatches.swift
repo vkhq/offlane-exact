@@ -10,10 +10,12 @@ import UIKit
 
 final class AppHatches: ExactModule {
     override func element(_ element: ExactElement) {
+        if element.hatch == .command { commandHatch(element) }
         // exact:element (exact hatch adds a word's line above this one)
     }
 
     override func elementEnded(_ element: ExactElement) {
+        if element.hatch == .command { commandHatchEnded(element) }
         // exact:elementEnded
     }
 

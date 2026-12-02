@@ -21,6 +21,7 @@ shape Row
   icon: string
   kind: string
   action: string
+  run: string
 
 routes nav
   home "/"
@@ -43,6 +44,10 @@ component Launcher
   state up = false
   derive shown = up and page.visibilityState == "visible"
   derive chosen = rows.at(selected)
+  // The last command handed to the Mac's command hatch, and a count that
+  // moves on each, so running one twice runs it twice.
+  state command = ""
+  state commands = 0
 
   action follow(url: string)
     nav = go(nav, url)
@@ -73,6 +78,32 @@ component Launcher
     query = ""
     selected = 0
     hideWindow()
+  // Runs the row at `i`: its first action.
+  action runAt(i: number)
+    match rows.at(i)
+      case some(r)
+        run(r.run)
+      case none
+        selected = 0
+  action run(what: string)
+    if what == "open-settings"
+      if panel
+        up = false
+        query = ""
+        selected = 0
+        hideWindow()
+        hand("settings")
+      else
+        nav = go(nav, "/settings")
+    if what == "about"
+      hand("about")
+    if what == "quit"
+      hand("quit")
+  // What only native code can do (open Settings' window, the About panel,
+  // quit): the command hatch hears it.
+  action hand(what: string)
+    command = what
+    commands = commands + 1
   action key(k: string, e: KeyboardEvent)
     if k == "Escape"
       if query != ""
@@ -104,6 +135,9 @@ component Launcher
             text "Open Launcher"
           button href="/settings" target="settings" aria-keyshortcuts="Meta+," testId="tray-settings"
             text "Settings…"
+        // The command hatch's hands: a press of this link is Settings…
+        link hatch="command" data-command=command data-runs=commands.toString() href="/settings" target="settings"
+          aria-hidden=true position="absolute" width=0 height=0 overflow="hidden" testId="command"
       for e in stack(nav) key=e.id
         if e.name == "home"
           column navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column"
@@ -116,7 +150,7 @@ component Launcher
             scroll id="results" flex=1 min-height=0 padding="4px 8px"
               column role="listbox" aria-label="Results" testId="results"
                 for r, i in rows key=r.id
-                  row role="option" aria-selected=(i == selected) height=38 padding="0 8px" gap=12 align-items="center"
+                  row role="option" aria-selected=(i == selected) press=runAt(i) height=38 padding="0 8px" gap=12 align-items="center"
                     border-radius=10 background-color=(i == selected ? "-exact-tertiary-fill" : "transparent")
                     testId=`row-${r.id}`
                     image r.icon aria-hidden=true font-size=18 color="-exact-secondary-label" width=22

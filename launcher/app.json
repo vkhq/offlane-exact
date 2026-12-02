@@ -28,5 +28,14 @@
   "app": {
     "id": "app.offlane.launcher-exact",
     "name": "Offlane Launcher"
-  }
+  },
+  "hatches": {
+    "command": [
+      "macos"
+    ]
+  },
+  "data": [
+    "command",
+    "runs"
+  ]
 }

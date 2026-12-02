@@ -1,16 +1,16 @@
 test "the panel opens on an empty search field over every row"
   expect tree has "search"
   expect text "search" == ""
-  expect tree has "row-settings"
-  expect tree has "row-about"
-  expect tree has "row-quit"
+  expect tree has "row-command:settings"
+  expect tree has "row-command:about"
+  expect tree has "row-command:quit"
   expect text "footer-action" == "Open"
 
 test "typing narrows the rows, and the footer follows the selected one"
   type "search" "quit"
   clock data
-  expect tree missing "row-settings"
-  expect tree has "row-quit"
+  expect tree missing "row-command:settings"
+  expect tree has "row-command:quit"
   expect text "footer-action" == "Quit"
 
 test "a search with no match says so"
@@ -25,7 +25,42 @@ test "Esc clears what is typed first"
   type "search" key "Escape"
   clock data
   expect state query == ""
-  expect tree has "row-settings"
+  expect tree has "row-command:settings"
+
+test "each row says what it is, and the footer what ↵ does with it"
+  expect text "title-command:settings" == "Open Settings"
+  expect text "title-command:about" == "About Offlane Launcher"
+  expect text "title-command:quit" == "Quit Offlane Launcher"
+  type "search" "quit"
+  clock data
+  expect text "footer-action" == "Quit"
+
+test "Open Settings runs from its row; on the web it opens in place"
+  tap "row-command:settings"
+  clock data
+  expect tree has "settings-hotkey"
+
+test "About and Quit hand their command to the Mac's command hatch" on web
+  tap "row-command:about"
+  clock data
+  expect state command == "about"
+  expect state commands == 1
+  tap "row-command:quit"
+  clock data
+  expect state command == "quit"
+  expect state commands == 2
+
+test "Open Settings from the panel hides it and opens Settings' own window" on macos
+  prefer has-focus true
+  tap "tray"
+  tap "tray-open"
+  clock data
+  tap "row-command:settings"
+  clock data
+  expect state up == false
+  expect state command == "settings"
+  session settings
+  expect tree has "settings-hotkey"
 
 test "the status item and the hotkey are the Mac's alone" on web
   expect tree missing "tray"
