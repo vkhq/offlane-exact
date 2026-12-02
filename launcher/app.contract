@@ -3,11 +3,14 @@
 // On the Mac the app's one window is the launcher's panel: the app is an
 // accessory (no Dock tile, no window at launch), the hotkey and the status
 // item show it, and it hides on Esc or when another app takes the focus.
-// Colours, fonts and materials name the platform's roles.
+// Colours, fonts and materials name the platform's roles. Settings… opens
+// a window of its own that runs this same root, so the panel's parts (the
+// hotkey, the status item, hiding on Esc or blur) belong to `main` alone.
 use globalShortcut, globalshortcut, GlobalShortcut from "@exact/global-shortcuts"
 
 shape Page
   platform: string
+  name: string
   visibilityState: string
   hasFocus: bool
 
@@ -28,9 +31,13 @@ component Launcher
   state selected = 0
   state hotkey = "Alt+Space" persist
   resource page = exactPage() as shape Page
-  resource shortcut = globalShortcut(id="toggle", keys=hotkey) when mac as shape GlobalShortcut else empty(id="toggle", keys="", registered=false)
-  resource rows = results(query) as shape Row[] else empty()
   derive mac = page.platform == "macos"
+  // This window is the launcher's panel, not Settings.
+  derive panel = mac and page.name == "main"
+  resource shortcut = globalShortcut(id="toggle", keys=hotkey) when panel as shape GlobalShortcut else empty(id="toggle", keys="", registered=false)
+  resource rows = results(query) as shape Row[] else empty()
+  // Whether the panel's hotkey is registered, kept where Settings' window reads it too.
+  state hotkeyOn = false persist
   // Whether the panel is up: what the app last did to its window, while the
   // system still shows it (a close by ⌘W also hides it).
   state up = false
@@ -72,19 +79,24 @@ component Launcher
         query = ""
         selected = 0
       else
-        if mac
+        if panel
           up = false
           query = ""
           hideWindow()
       preventDefault()
 
+  task noteHotkey when panel and shortcut.registered != hotkeyOn
+    after(1, noteRegistration)
+  action noteRegistration
+    hotkeyOn = shortcut.registered
+
   // Another app took the focus: the panel goes, as a panel does.
-  task blurHide when mac and shown and not page.hasFocus
+  task blurHide when panel and shown and not page.hasFocus
     after(1, hidePanel)
 
   view
     main testId="root" navigationKey=`${top(nav).id}` navigate=follow globalshortcut=toggle key=key width="100%" height="100%" backgroundMaterial="popover"
-      if mac
+      if panel
         button -exact-menu="status" aria-label="Offlane Launcher" popovertarget="tray-menu" testId="tray"
           image "symbol:search"
         column id="tray-menu" popover="auto" role="menu" aria-label="Offlane Launcher"
@@ -132,4 +144,4 @@ component Launcher
             row gap=8 align-items="center"
               text "Launcher hotkey" flex=1
               text formatShortcut(hotkey) testId="settings-hotkey"
-            text (shortcut.registered ? "The hotkey is on." : "The hotkey isn't available here.") font="-exact-footnote" color="-exact-secondary-label" testId="settings-hotkey-state"
+            text (hotkeyOn ? "The hotkey is on." : "The hotkey isn't available here.") font="-exact-footnote" color="-exact-secondary-label" testId="settings-hotkey-state"

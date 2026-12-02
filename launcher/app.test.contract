@@ -71,11 +71,31 @@ test "another app taking the focus hides the panel" on macos
   clock data
   expect state up == false
 
-test "the status item's Settings… opens the Settings window" on macos
-  prefer has-focus true
+test "the status item's Settings… opens its own window, a plain one with none of the panel's parts" on macos
   tap "tray"
   tap "tray-settings"
   clock data
   session settings
+  clock +1
+  clock data
   expect tree has "settings-hotkey"
+  expect state page.name == "settings"
+  expect state panel == false
+  expect tree missing "tray"
+  expect state shortcut.registered == false
   expect text "settings-hotkey-state" == "The hotkey is on."
+
+test "Esc in the Settings window leaves it, and the panel's hotkey still works" on macos
+  tap "tray"
+  tap "tray-settings"
+  clock data
+  session settings
+  type "root" key "Escape"
+  clock data
+  expect tree has "settings-hotkey"
+  session main
+  prefer has-focus true
+  tap listed globalShortcuts "toggle"
+  clock data
+  expect state up == true
+  expect state shortcut.registered == true
