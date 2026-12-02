@@ -1,6 +1,6 @@
 # Launcher on Exact: build plan
 
-Goal: a native macOS launcher, built on Exact, that behaves like Offlane's Electron
+Goal: a native macOS launcher (macOS only: no Linux or Windows work), built on Exact, that behaves like Offlane's Electron
 launcher (`reference/offlane-launcher/`), **without Offlane's tools**. Each step is
 small, ends with tests, and is verified as far as the cloud can. The Mac build runs
 on CI once per batch.
@@ -32,7 +32,7 @@ Run one batch per session, in order. After each, the owner tests the Mac build.
 - [x] **E0.1 Bootstrap and a green Mac build.** Wait for the bootstrap. Set `app.json`'s
 name ("Offlane Launcher"), keep the bundle id. Make the window a plain
 search-field screen in place of the starter's.
-Done when: `contract build` is clean, `test web` and `test linux` pass, and the
+Done when: `contract build` is clean, `test web` passes, and the
 `mac` workflow is green with an artifact. [mac]
 
 - [x] **E0.2 Panel window spike.** Find out how to show a floating, non-activating panel
@@ -59,7 +59,7 @@ Done when: the menu items work under the agent. [mac]
 selected row's action and ⌘K. Use the system's materials and colours (no
 literal colours), and follow `reference/offlane-launcher/renderer/launcher.css`
 for sizes. Light and dark both work.
-Done when: screenshots on web and Linux look right. Mac screenshot: CI
+Done when: web screenshots look right. Mac screenshot: CI
 `agent macos "screenshot …"` uploaded with the run, if possible. [mac]
 
 ## E1: Search core
@@ -77,7 +77,7 @@ and typing always goes to the field. Follow `reference/.../renderer/keys.ts`.
 
 **E1.4 Store.** SQLite (`sqlite.open app:/data/launcher.db`) for usage and
 settings. Empty-query suggestions come from frecency (`shared/suggestions.ts`).
-Done when (E1): tests cover ranking order, keys and suggestions on web and Linux.
+Done when (E1): tests cover ranking order, keys and suggestions, on web and in the Mac build.
 
 ## E2: Actions and settings
 
@@ -174,7 +174,8 @@ key kept by `secret.keep`. Retention follows the settings.
   `xcode-27` image. A cold Mac run takes about 38 minutes: bootstrap, `test macos`,
   then an ad-hoc-signed release .app of about 10 MB. A cold Linux bootstrap takes
   about 32 minutes and uses about 9.5 GB (toolchains plus both `target/` folders).
-  The starter app's tests passed on web, Linux and macOS.
+  The starter app's tests passed on web, Linux and macOS. (On 2 Dec the owner
+  narrowed the app to macOS only: the Linux host and its CI were removed.)
 
 Batch 1 (E0.1–E0.5), 2 Dec 2026. Mac run 46845829997 green: 5 tests on every host
 plus 5 `on macos`, screenshots uploaded, .app built.

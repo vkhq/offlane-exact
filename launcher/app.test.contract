@@ -27,7 +27,7 @@ test "Esc clears what is typed first"
   expect state query == ""
   expect tree has "row-settings"
 
-test "the status item and the hotkey are the Mac's alone" on web, linux
+test "the status item and the hotkey are the Mac's alone" on web
   expect tree missing "tray"
   expect state shortcut.registered == false
 

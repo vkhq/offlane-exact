@@ -11,14 +11,12 @@
         "minHeight": 320,
         "keepRunning": true
       }
-    },
-    "linux": {}
+    }
   },
   "deploy": {
     "store": {
       "web": "0",
-      "macos": "0",
-      "linux": "0"
+      "macos": "0"
     }
   },
   "$schema": ".exact/checkout/scripts/app.schema.json",

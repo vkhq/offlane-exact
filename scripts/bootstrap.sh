@@ -18,17 +18,6 @@ export EXACT_FEEDBACK=0
 fail() { echo "FAILED: $*"; echo "$*" >"$state/failed"; exit 1; }
 step() { echo; echo "--- $*"; }
 
-# Linux packages the Linux host links against (the environment's setup script
-# installs them as root; this is the fallback when it did not).
-if [ "$(uname)" = Linux ] && ! pkg-config --exists libinput wayland-client xkbcommon 2>/dev/null; then
-  step "apt packages"
-  SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo -n"
-  $SUDO apt-get update -q && $SUDO apt-get install -y --no-install-recommends \
-    pkg-config clang libudev-dev libinput-dev libdrm-dev libgbm-dev \
-    libxkbcommon-dev libfontconfig1-dev libfreetype-dev libwayland-dev \
-    || echo "warning: apt packages not installed; the Linux host build will fail"
-fi
-
 # Bun 1.4.2 in ~/.bun-1.4.2, where every exact.mjs looks first.
 BUN_DIR="$HOME/.bun-1.4.2/bin"
 if [ "$("$BUN_DIR/bun" --version 2>/dev/null)" != 1.4.2 ]; then
@@ -70,14 +59,9 @@ bun scripts/exact.mjs setup --platform web || echo "warning: web setup failed; t
 cd "$root/launcher" || fail "no launcher/ folder"
 step "launcher: checkout link and first compile"
 bun exact.mjs --help >/dev/null
-# The app's @exact/* packages, by path through .exact/checkout (made just above).
-bun install --frozen-lockfile || fail "launcher bun install"
+if [ -f bun.lock ]; then bun install --frozen-lockfile || fail "bun install in launcher/"
+else bun install || fail "bun install in launcher/"; fi
 bun exact.mjs contract build app.contract --json --errors-only || fail "contract build"
-
-if [ "$(uname)" = Linux ]; then
-  step "launcher: Linux host build"
-  bun exact.mjs linux || echo "warning: Linux host build failed; test linux will not run"
-fi
 
 cat "$root/EXACT_PIN" >"$state/done"
 echo; echo "=== bootstrap done $(date -u +%FT%TZ)"

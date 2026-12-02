@@ -2,7 +2,7 @@
 # Replaces the vendored exact/ with another commit of github.com/expo/exact
 # and records it in EXACT_PIN. Exact is pre-1.0 and changes daily: after this,
 # run `bun exact.mjs update`, `contract migrate` and the tests in launcher/,
-# and the linux workflow, before committing.
+# and the mac workflow with tests, before committing.
 #   scripts/update-exact.sh <commit>      (default: the newest main)
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
