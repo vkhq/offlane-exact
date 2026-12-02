@@ -66,7 +66,7 @@ jobs:
         working-directory: launcher
         run: |
           mkdir -p ../screenshots
-          ~/.bun-1.4.2/bin/bun exact.mjs agent macos --chrome platform \
+          ~/.bun-1.4.2/bin/bun exact.mjs agent macos --size 750x475 --chrome platform \
             "prefer has-focus true" "tap tray" "tap tray-open" "clock data" \
             "screenshot ../screenshots/mac-light.png window" \
             "prefer color-scheme dark" "clock settle" "screenshot ../screenshots/mac-dark.png window" \

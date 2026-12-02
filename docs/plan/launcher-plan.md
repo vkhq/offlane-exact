@@ -29,13 +29,13 @@ Run one batch per session, in order. After each, the owner tests the Mac build.
 
 ## E0: Foundations
 
-**E0.1 Bootstrap and a green Mac build.** Wait for the bootstrap. Set `app.json`'s
+- [x] **E0.1 Bootstrap and a green Mac build.** Wait for the bootstrap. Set `app.json`'s
 name ("Offlane Launcher"), keep the bundle id. Make the window a plain
 search-field screen in place of the starter's.
 Done when: `contract build` is clean, `test web` and `test linux` pass, and the
 `mac` workflow is green with an artifact. [mac]
 
-**E0.2 Panel window spike.** Find out how to show a floating, non-activating panel
+- [x] **E0.2 Panel window spike.** Find out how to show a floating, non-activating panel
 (over full-screen apps, on every Space) from app code, not only from a link
 press: `windowKind="panel"`, `second-window`, `floating-window`, window commands.
 Write what works, and what doesn't, under "Exact findings". If Exact can't do
@@ -45,17 +45,17 @@ closest to Offlane's panel (`reference/offlane-launcher/main/window.ts`).
 Done when: the chosen panel opens and hides from an action, with a test
 `on macos`. [mac] Owner: floats over a full-screen app, on another Space. [owner]
 
-**E0.3 Global hotkey.** `@exact/global-shortcuts`, default ⌥Space, toggles the
+- [x] **E0.3 Global hotkey.** `@exact/global-shortcuts`, default ⌥Space, toggles the
 panel. Esc hides it, and so does clicking another app.
 Done when: an agent `tap` of the shortcut shows it, and a second hides it
 (`on macos`). [mac] Owner: works from inside other apps. [owner]
 
-**E0.4 Menu bar and keep running.** A status item opens the panel, with a menu
+- [x] **E0.4 Menu bar and keep running.** A status item opens the panel, with a menu
 holding Open Launcher, Settings… and Quit. Use `keepRunning`. The app has no
 Dock icon if Exact allows it (`LSUIElement`/activation policy); record the answer.
 Done when: the menu items work under the agent. [mac]
 
-**E0.5 Look.** A search field on top, a results list below, a footer showing the
+- [x] **E0.5 Look.** A search field on top, a results list below, a footer showing the
 selected row's action and ⌘K. Use the system's materials and colours (no
 literal colours), and follow `reference/offlane-launcher/renderer/launcher.css`
 for sizes. Light and dark both work.
@@ -176,6 +176,62 @@ key kept by `secret.keep`. Retention follows the settings.
   about 32 minutes and uses about 9.5 GB (toolchains plus both `target/` folders).
   The starter app's tests passed on web, Linux and macOS.
 
+Batch 1 (E0.1–E0.5), 2 Dec 2026. Mac run 46845829997 green: 5 tests on every host
+plus 5 `on macos`, screenshots uploaded, .app built.
+
+- **Panel (E0.2).** `windowKind="panel"` (the HUD route panel) opens only from a
+  lowered `#panel` link press, so no action, hotkey or status item can open it.
+  Chose option (a)+(b): the main window is the panel. `activationPolicy:
+  "accessory"`, `keepRunning: true`, `setWindowAlwaysOnTop(true)` (.floating),
+  `focus()` / `hideWindow()` to show and hide, and a window access hatch
+  (`modules/apple/WindowHatch.swift`, made with `exact hatch --window`) for what
+  Contract can't say: `canJoinAllSpaces`, `fullScreenAuxiliary`, out of window
+  cycling and the Window menu, no title bar or traffic lights, not movable,
+  centred. It is a normal key window, not a true non-activating panel: showing it
+  activates the app. Whether focus goes back to the previous app on hide is an
+  owner check.
+- **Blur.** `exactPage().hasFocus` going false is the signal; a `task … when mac
+  and shown and not page.hasFocus` hides after 1 ms.
+- **Visibility under the agent.** On the Mac agent, `page.visibilityState` is
+  the driver's substituted value, so `hideWindow()` doesn't change it in tests.
+  The app keeps its own `state up` (what it last did to the window), and tests
+  check that.
+- **Hotkey (E0.3).** `@exact/global-shortcuts` works on macOS (`registered`
+  true; `tap listed globalShortcuts "toggle"` fires it). On web and Linux the read
+  refuses; it is gated `when mac` with an `else` placeholder, which needs a
+  constant `keys`. The package must be installed (`bun install`) or the contract
+  fails `contract-use-package`, so `scripts/bootstrap.sh` now runs
+  `bun install --frozen-lockfile` in `launcher/`.
+- **Status item and Dock (E0.4).** `button -exact-menu="status"` with a
+  `popover role="menu"` column is the status item; elsewhere it'd be a plain
+  button, so it is inside `if mac`. `activationPolicy: "accessory"` is written as
+  `LSUIElement`: no Dock icon, no window at launch, and the host appends
+  "Quit Offlane Launcher" to the status menu itself. Settings… needs
+  `href="/settings" target="settings"`; without `target` it navigates the main
+  window and no Settings window exists.
+- **Look (E0.5).** `backgroundMaterial="popover"`, `-exact-tertiary-fill` for the
+  selected row, `-exact-secondary-label`, `-exact-tertiary-label`,
+  `-exact-separator`; no literal colours. Light and dark checked on web, Linux and
+  macOS. The Mac agent's screenshots default to a 420×900 window (`--size`), not
+  the app's 750×475; `mac.yml` now passes `--size 750x475`.
+- **Warning kept.** `lower-role-keys` on the results listbox: arrow keys come with
+  keyboard navigation in the search core batch.
+
 ## Owner checks
 
 (Each batch adds the checks that need the owner at the Mac, as one checklist.)
+
+Batch 1 (app from run 46845829997, artifact `offlane-launcher-macos`):
+
+- [ ] Launching shows no Dock icon and no window, only the magnifier in the menu bar.
+- [ ] Status menu: Open Launcher shows the panel; Settings… opens a Settings
+      window; Quit Offlane Launcher quits.
+- [ ] ⌥Space from inside another app shows the panel with the cursor in the
+      field; ⌥Space again hides it.
+- [ ] Esc with text clears it; Esc again hides the panel.
+- [ ] Clicking another app hides the panel.
+- [ ] After hiding, the app you were in has the focus again.
+- [ ] The panel shows over a full-screen app, and on another Space.
+- [ ] It has no title bar or traffic lights, can't be dragged, and is centred.
+- [ ] Light and dark look right, with the translucent popover material.
+- [ ] Whether ⌥Space clashes with anything on your Mac (input sources, other apps).
