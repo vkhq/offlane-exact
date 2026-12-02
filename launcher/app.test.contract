@@ -58,7 +58,57 @@ test "ranking forgives missing letters and ignores accents"
   clock data
   expect tree has "row-command:about"
 
-test "Open Settings runs from its row; on the web it opens in place"
+test "↓ and ↑ move the selection, wrapping at either end, and the footer follows"
+  clock data
+  expect state selected == 0
+  type "search" key "ArrowDown"
+  expect state selected == 1
+  type "search" key "ArrowDown"
+  type "search" key "ArrowDown"
+  expect state selected == 0
+  type "search" key "ArrowUp"
+  expect state selected == 2
+  expect text "footer-action" == "Quit"
+
+test "⌃N and ⌃P move the selection as ↓ and ↑ do"
+  clock data
+  type "search" key "Control+n"
+  expect state selected == 1
+  type "search" key "Control+p"
+  type "search" key "Control+p"
+  expect state selected == 2
+
+test "typing puts the selection back on the first row"
+  clock data
+  type "search" key "ArrowDown"
+  type "search" "a"
+  clock data
+  expect state selected == 0
+
+test "↵ runs the selected row"
+  type "search" "about"
+  clock data
+  type "search" key "Enter"
+  clock data
+  expect state command == "about"
+
+test "⌘2 runs the second row" on macos
+  clock data
+  type "search" key "Meta+2"
+  clock data
+  expect state command == "about"
+
+test "⌘ and a number run that row; ⌘ held shows the numbers" on web
+  clock data
+  type "search" key "Meta" down
+  expect text "kind-command:about" == "⌘2"
+  type "search" key "Meta" up
+  expect text "kind-command:about" == "Command"
+  type "search" key "Meta+3"
+  clock data
+  expect state command == "quit"
+
+test "Open Settings runs from its row; on the web it opens in place" on web
   tap "row-command:settings"
   clock data
   expect tree has "settings-hotkey"

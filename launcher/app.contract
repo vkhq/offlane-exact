@@ -48,6 +48,7 @@ component Launcher
   // moves on each, so running one twice runs it twice.
   state command = ""
   state commands = 0
+  state metaHeld = false
 
   action follow(url: string)
     nav = go(nav, url)
@@ -105,6 +106,7 @@ component Launcher
     command = what
     commands = commands + 1
   action key(k: string, e: KeyboardEvent)
+    let current = selected
     if k == "Escape"
       if query != ""
         query = ""
@@ -115,6 +117,43 @@ component Launcher
           query = ""
           hideWindow()
       preventDefault()
+    // ↑/↓, or ⌃P/⌃N as in Emacs and macOS text fields, move the selection,
+    // wrapping at either end; ↵ runs it, ⌘1–⌘9 run one of the first nine.
+    let plain = not e.metaKey and not e.altKey and not e.shiftKey
+    if plain and not e.ctrlKey and k == "ArrowDown"
+      move(1)
+      preventDefault()
+    if plain and not e.ctrlKey and k == "ArrowUp"
+      move(-1)
+      preventDefault()
+    if plain and e.ctrlKey and k == "n"
+      move(1)
+      preventDefault()
+    if plain and e.ctrlKey and k == "p"
+      move(-1)
+      preventDefault()
+    let enter = k == "Enter" and not e.metaKey and not e.altKey and not e.ctrlKey
+    let numbered = e.metaKey and not e.ctrlKey and not e.altKey and k.length == 1 and "123456789".includes(k)
+    if enter or numbered
+      runAt(enter ? current : "123456789".indexOf(k))
+      preventDefault()
+    // ⌘ held alone: the first nine rows show their keys.
+    metaHeld = k == "Meta"
+    // Typing always goes to the field.
+    if k.length == 1 and not e.metaKey and not e.ctrlKey
+      focus("search")
+  action keyUp(k: string, e: KeyboardEvent)
+    if k == "Meta"
+      metaHeld = false
+  action move(step: number)
+    if rows.length > 0
+      let next = (selected + step + rows.length) % rows.length
+      selected = next
+      scrollIntoView(`option-${next}`, block="nearest")
+  task releaseMeta when metaHeld and not page.hasFocus
+    after(1, forgetMeta)
+  action forgetMeta
+    metaHeld = false
 
   task noteHotkey when panel and shortcut.registered != hotkeyOn
     after(1, noteRegistration)
@@ -126,7 +165,7 @@ component Launcher
     after(1, hidePanel)
 
   view
-    main testId="root" navigationKey=`${top(nav).id}` navigate=follow globalshortcut=toggle key=key width="100%" height="100%" backgroundMaterial="popover"
+    main testId="root" navigationKey=`${top(nav).id}` navigate=follow globalshortcut=toggle key=key keyup=keyUp width="100%" height="100%" backgroundMaterial="popover"
       if panel
         button -exact-menu="status" aria-label="Offlane Launcher" popovertarget="tray-menu" testId="tray"
           image "symbol:search"
@@ -148,15 +187,17 @@ component Launcher
                 aria-label="Search" testId="search"
             hr margin=0 color="-exact-separator"
             scroll id="results" flex=1 min-height=0 padding="4px 8px"
+              // The keys are the root's (`key`): the field keeps the focus while they move the selection.
+              // exact-accept lower-role-keys
               column role="listbox" aria-label="Results" testId="results"
                 for r, i in rows key=r.id
-                  row role="option" aria-selected=(i == selected) press=runAt(i) height=38 padding="0 8px" gap=12 align-items="center"
+                  row role="option" aria-selected=(i == selected) press=runAt(i) id=`option-${i}` height=38 padding="0 8px" gap=12 align-items="center"
                     border-radius=10 background-color=(i == selected ? "-exact-tertiary-fill" : "transparent")
                     testId=`row-${r.id}`
                     image r.icon aria-hidden=true font-size=18 color="-exact-secondary-label" width=22
                     text r.title font-size=13 font-weight=500 flex-shrink=0 testId=`title-${r.id}`
                     text r.subtitle font-size=13 color="-exact-secondary-label" flex=1 min-width=0 text-overflow="ellipsis" white-space="nowrap" overflow="hidden"
-                    text r.kind font-size=13 color="-exact-secondary-label" flex-shrink=0
+                    text (metaHeld and i < 9 ? `⌘${i + 1}` : r.kind) font-size=13 color="-exact-secondary-label" flex-shrink=0 testId=`kind-${r.id}`
                 if rows.length == 0
                   text "No results" font-size=13 font-weight=500 color="-exact-secondary-label" text-align="center" padding="12px 0 24px" testId="empty"
             hr margin=0 color="-exact-separator"
