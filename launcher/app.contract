@@ -33,12 +33,16 @@ routes nav
 component Launcher
   state query = ""
   state selected = 0
-  state hotkey = "Alt+Space" persist
+  state hotkey = "Control+Space" persist
+  // ⌥Space was the default before ⌃Space, never a choice: a kept "Alt+Space"
+  // moves to the new default once, and any other kept hotkey stays.
+  state hotkeyMoved = false persist
+  derive hotkeyChord = (not hotkeyMoved and hotkey == "Alt+Space") ? "Control+Space" : hotkey
   resource page = exactPage() as shape Page
   derive mac = page.platform == "macos"
   // This window is the launcher's panel, not Settings.
   derive panel = mac and page.name == "main"
-  resource shortcut = globalShortcut(id="toggle", keys=hotkey) when panel as shape GlobalShortcut else empty(id="toggle", keys="", registered=false)
+  resource shortcut = globalShortcut(id="toggle", keys=hotkeyChord) when panel as shape GlobalShortcut else empty(id="toggle", keys="", registered=false)
   resource rows = results(query) as shape Row[] else empty()
   // A use of a row: what it learns ranks it (and suggests it) next time.
   mutation used as shape Reply refreshes rows
@@ -167,6 +171,13 @@ component Launcher
   action forgetMeta
     metaHeld = false
 
+  task moveOldHotkey when not hotkeyMoved
+    after(1, moveHotkey)
+  action moveHotkey
+    if hotkey == "Alt+Space"
+      hotkey = "Control+Space"
+    hotkeyMoved = true
+
   task noteHotkey when panel and shortcut.registered != hotkeyOn
     after(1, noteRegistration)
   action noteRegistration
@@ -231,5 +242,5 @@ component Launcher
               text "General" role="heading" aria-level=1 flex=1
             row gap=8 align-items="center"
               text "Launcher hotkey" flex=1
-              text formatShortcut(hotkey) testId="settings-hotkey"
+              text formatShortcut(hotkeyChord) testId="settings-hotkey"
             text (hotkeyOn ? "The hotkey is on." : "The hotkey isn't available here.") font="-exact-footnote" color="-exact-secondary-label" testId="settings-hotkey-state"

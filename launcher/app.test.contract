@@ -160,6 +160,7 @@ test "Open Settings runs from its row; on the web it opens in place" on web
   tap "row-command:settings"
   clock data
   expect tree has "settings-hotkey"
+  expect text "settings-hotkey-state" == "The hotkey isn't available here."
 
 test "About and Quit hand their command to the Mac's command hatch" on web
   tap "row-command:about"
@@ -187,6 +188,36 @@ test "Open Settings from the panel hides it and opens Settings' own window" on m
   session settings
   expect tree has "settings-hotkey"
 
+test "a fresh install's hotkey is ⌃Space"
+  expect state hotkey == "Control+Space"
+  expect state hotkeyChord == "Control+Space"
+  clock +1
+  expect state hotkeyMoved == true
+  expect state hotkey == "Control+Space"
+
+test "a kept ⌥Space, the old default, moves to ⌃Space once"
+  stored hotkey "Alt+Space"
+  expect state hotkeyChord == "Control+Space"
+  clock +1
+  expect state hotkey == "Control+Space"
+  expect state hotkeyMoved == true
+  reload
+  clock +1
+  expect state hotkey == "Control+Space"
+
+test "a hotkey kept after the move stays as it is, ⌥Space too"
+  stored hotkey "Alt+Space"
+  stored hotkeyMoved true
+  clock +1
+  expect state hotkey == "Alt+Space"
+  expect state hotkeyChord == "Alt+Space"
+
+test "any other kept hotkey stays"
+  stored hotkey "Control+Alt+K"
+  clock +1
+  expect state hotkey == "Control+Alt+K"
+  expect state hotkeyMoved == true
+
 test "the status item and the hotkey are the Mac's alone" on web
   expect tree missing "tray"
   expect state shortcut.registered == false
@@ -205,6 +236,7 @@ test "the hotkey hides the panel it shows, and shows it again" on macos
   tap "tray-open"
   clock data
   expect state shortcut.registered == true
+  expect state shortcut.keys == "Control+Space"
   tap listed globalShortcuts "toggle"
   clock data
   expect state up == false
@@ -247,6 +279,20 @@ test "the status item's Settings… opens its own window, a plain one with none 
   expect tree missing "tray"
   expect state shortcut.registered == false
   expect text "settings-hotkey-state" == "The hotkey is on."
+  expect text "settings-hotkey" == "⌃Space"
+
+test "a kept ⌥Space registers as ⌃Space on the Mac" on macos
+  stored hotkey "Alt+Space"
+  prefer has-focus true
+  tap "tray"
+  tap "tray-open"
+  clock data
+  expect state shortcut.keys == "Control+Space"
+  expect state shortcut.registered == true
+  clock +1
+  clock data
+  expect state hotkey == "Control+Space"
+  expect state shortcut.registered == true
 
 test "Esc in the Settings window leaves it, and the panel's hotkey still works" on macos
   tap "tray"
