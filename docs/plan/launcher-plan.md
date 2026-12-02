@@ -77,7 +77,7 @@ Done when: `on macos` tests open Settings from the status menu without
 `prefer has-focus true` and find its window in front with focus, and Quit ends
 the app. [mac] Owner: both menu items work from inside another app. [owner]
 
-- [x] **E1.1 Items and providers.** The item shape (id, title, subtitle, icon, kind,
+- [ ] **E1.1 Items and providers.** (Done but one Mac test: see "Left from batch 2".) The item shape (id, title, subtitle, icon, kind,
 keywords, actions), plus a provider interface in `app.ts`. Built-in commands:
 Open Settings, Quit, About.
 
@@ -231,7 +231,24 @@ plus 5 `on macos`, screenshots uploaded, .app built.
 - **Warning kept.** `lower-role-keys` on the results listbox: arrow keys come with
   keyboard navigation in the search core batch.
 
-Batch 2 (E1.0–E1.4), 2 Dec 2026. Mac run RUNID (see the batch's report).
+Batch 2 (E1.0–E1.4), 2 Dec 2026. Mac test runs 46864866670, 46870052323 and
+46875191332: the last 21 passed, 1 failed (below). The .app to try comes from
+the build-only run 46879391590 (`tests=false`).
+
+**Left from batch 2.** On the Mac, running Open Settings from the panel's row
+(↵) does not open the Settings window under the agent: the test "Open Settings
+from the panel hides it and opens Settings' own window" finds only `main`
+(`session settings: no window has that label`). The panel hides, and the view
+sets the command hatch's `data-command="settings"` and moves `data-runs` on
+(both checked), so either the hatch is not called for the hidden link (its
+window was just ordered out, or the node is zero-sized), or its `click()` on a
+link presses the link's `press` without following `href`/`target`. Next: read
+`agent macos … logs` after the ↵ for the hatch's own `command settings` line
+and the `click (delivery: hatch)` line, and if the click lands but the link
+isn't followed, open Settings natively in the hatch instead (perform the
+status menu's Settings… item, or a window from `NSApp`'s Settings action).
+Settings… from the status menu works and is tested.
+
 
 - **Status menu (E1.0): the cause.** Every window's session runs the app's
   hatches and its whole root. So the Settings window got the window hatch
@@ -312,7 +329,7 @@ Batch 1 (app from run 46845829997, artifact `offlane-launcher-macos`):
 Owner tested 2 Dec 2026: everything passed except the status menu's Settings… or
 Quit (which one wasn't recorded). Fixed first in batch 2 (E1.0).
 
-Batch 2 (app from run RUNID, artifact `offlane-launcher-macos`):
+Batch 2 (app from run 46879391590, artifact `offlane-launcher-macos`):
 
 - [ ] Status menu ▸ Settings… from inside another app: the Settings window
       opens in front with focus, with a title bar and close button, and can be
@@ -320,7 +337,8 @@ Batch 2 (app from run RUNID, artifact `offlane-launcher-macos`):
 - [ ] Status menu ▸ Quit Offlane Launcher quits (the magnifier leaves the menu
       bar), within a few seconds.
 - [ ] In the panel, typing "settings" and ↵ opens the same Settings window
-      (the panel hides first).
+      (the panel hides first). Known to fail under the agent; see "Left from
+      batch 2". Note what happens.
 - [ ] "About Offlane Launcher" (↵ on its row) shows the About panel in front.
 - [ ] "Quit Offlane Launcher" from the panel quits.
 - [ ] ↑/↓, ⌃N/⌃P move the selection; holding ⌘ shows ⌘1–⌘3 on the rows, and
