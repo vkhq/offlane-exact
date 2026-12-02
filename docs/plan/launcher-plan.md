@@ -261,7 +261,10 @@ Batch 2 (E1.0–E1.4), 2 Dec 2026. Mac run RUNID (see the batch's report).
   (`modules/apple/CommandHatch.swift`) on a hidden `link href="/settings"
   target="settings"` does them: the view sets `data-command` and moves
   `data-runs` on; the hatch then `click()`s the link (Settings), calls
-  `orderFrontStandardAboutPanel`, or `NSApp.terminate`. `data-seq` can't be a
+  `orderFrontStandardAboutPanel`, or `NSApp.terminate`. A hatch's `click()`
+  is refused on a node with no `press` handler (the second Mac run, 46870052323,
+  failed on it: no Settings window opened), so the link carries a harmless
+  `press` too, and is still followed. `data-seq` can't be a
   hatch word (the web host writes it). On the web, Open Settings navigates in
   place.
 - **Ranking on Hermes.** `search/normalize.ts` checks once for NFKD and
