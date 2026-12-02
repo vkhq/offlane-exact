@@ -237,7 +237,7 @@ plus 5 `on macos`, screenshots uploaded, .app built.
   keyboard navigation in the search core batch.
 
 Batch 2 (E1.0–E1.4), 2 Dec 2026, finished in a follow-up session with the ⌃Space
-change. Mac runs 46870052323 (batch 2's last) and 46884601052 (the follow-up's
+change. Mac runs 46870052323 (batch 2's last) and 46891161620 (the follow-up's
 last): 26 `on macos`/shared tests pass, one fails (Open Settings from the panel).
 
 - **Status menu (E1.0): the cause.** Every window's session runs the app's
