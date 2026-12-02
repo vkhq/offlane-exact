@@ -70,6 +70,8 @@ bun scripts/exact.mjs setup --platform web || echo "warning: web setup failed; t
 cd "$root/launcher" || fail "no launcher/ folder"
 step "launcher: checkout link and first compile"
 bun exact.mjs --help >/dev/null
+# The app's @exact/* packages, by path through .exact/checkout (made just above).
+bun install --frozen-lockfile || fail "launcher bun install"
 bun exact.mjs contract build app.contract --json --errors-only || fail "contract build"
 
 if [ "$(uname)" = Linux ]; then
