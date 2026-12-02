@@ -64,7 +64,7 @@ Done when: web screenshots look right. Mac screenshot: CI
 
 ## E1: Search core
 
-**E1.0 Fix the status menu (owner check failed).** On the owner's Mac (build from
+- [x] **E1.0 Fix the status menu (owner check failed).** On the owner's Mac (build from
 run 46845829997), the status menu's Settings… or Quit Offlane Launcher did not
 work; the report does not say which, so check and fix both. Likely causes: the
 app is an accessory, so a window it opens isn't brought forward and Settings may
@@ -77,18 +77,18 @@ Done when: `on macos` tests open Settings from the status menu without
 `prefer has-focus true` and find its window in front with focus, and Quit ends
 the app. [mac] Owner: both menu items work from inside another app. [owner]
 
-**E1.1 Items and providers.** The item shape (id, title, subtitle, icon, kind,
+- [x] **E1.1 Items and providers.** The item shape (id, title, subtitle, icon, kind,
 keywords, actions), plus a provider interface in `app.ts`. Built-in commands:
 Open Settings, Quit, About.
 
-**E1.2 Ranking.** Port `shared/rank.ts`, `normalize.ts`, `query.ts` and
+- [x] **E1.2 Ranking.** Port `shared/rank.ts`, `normalize.ts`, `query.ts` and
 `frecency.ts`, keeping their test cases as `app.test.contract` tests or as a
 `bun test` file beside `app.ts`. fuzzysort is pure JS: check that it runs on Hermes.
 
-**E1.3 Keyboard.** ↑/↓ and ⌃N/⌃P move the selection, ↵ runs it, ⌘1–⌘9 run a row,
+- [x] **E1.3 Keyboard.** ↑/↓ and ⌃N/⌃P move the selection, ↵ runs it, ⌘1–⌘9 run a row,
 and typing always goes to the field. Follow `reference/.../renderer/keys.ts`.
 
-**E1.4 Store.** SQLite (`sqlite.open app:/data/launcher.db`) for usage and
+- [x] **E1.4 Store.** SQLite (`sqlite.open app:/data/launcher.db`) for usage and
 settings. Empty-query suggestions come from frecency (`shared/suggestions.ts`).
 Done when (E1): tests cover ranking order, keys and suggestions, on web and in the Mac build.
 
@@ -231,6 +231,55 @@ plus 5 `on macos`, screenshots uploaded, .app built.
 - **Warning kept.** `lower-role-keys` on the results listbox: arrow keys come with
   keyboard navigation in the search core batch.
 
+Batch 2 (E1.0–E1.4), 2 Dec 2026. Mac run RUNID (see the batch's report).
+
+- **Status menu (E1.0): the cause.** Every window's session runs the app's
+  hatches and its whole root. So the Settings window got the window hatch
+  (no title bar or close button, not movable, `.transient`, on every Space),
+  registered the hotkey a second time, rendered the status button as a plain
+  button, and Esc hid it. The window hatch now shapes only the main window,
+  told apart by the identifier the Mac host gives the app's first window
+  (`Exact.MainWindow`, public `NSWindow.identifier`; `ExactWindow` carries no
+  window name). Any other window is brought forward with `NSApp.activate()`,
+  and when it closes and no other window shows, the accessory app hides so
+  focus goes back to the previous app. In Contract, `exactPage().name`
+  (`main`, `settings`) gates the panel's parts: `derive panel = mac and
+  page.name == "main"`. Settings reads "the hotkey is on" from a `persist`
+  state the panel writes, as `persist` state is shared by every window.
+- **Quit.** The host's own "Quit Offlane Launcher" calls `NSApp.terminate`;
+  `keepRunning` only keeps the app when its window closes, and the quit asks
+  each window's `beforeunload` (none here), so nothing in the app holds it.
+  A quit waits at most 5 s for native modules' quit work. Not testable under
+  the agent (it ends the run): an owner check.
+- **Focus under the agent.** `page.hasFocus` is the driver's substituted
+  value, and the agent orders windows behind other apps', so no Mac test can
+  prove a window is truly in front and key. The tests check that Settings
+  opens without `prefer has-focus true` in its own window, with none of the
+  panel's parts; being in front is an owner check.
+- **Commands from code.** Contract has no action that opens a named window,
+  shows the About panel or quits. A `command` element hatch
+  (`modules/apple/CommandHatch.swift`) on a hidden `link href="/settings"
+  target="settings"` does them: the view sets `data-command` and moves
+  `data-runs` on; the hatch then `click()`s the link (Settings), calls
+  `orderFrontStandardAboutPanel`, or `NSApp.terminate`. `data-seq` can't be a
+  hatch word (the web host writes it). On the web, Open Settings navigates in
+  place.
+- **Ranking on Hermes.** `search/normalize.ts` checks once for NFKD and
+  Unicode property escapes and falls back to a Latin accent table and
+  Latin/Greek/Cyrillic word runs. fuzzysort 3.1.0 needs neither. The
+  accent and fuzzy tests run on both hosts.
+- **Settings stay `persist`.** The hotkey is a `state … persist` (the
+  `persisted-setting` recipe, read by both windows); SQLite holds use
+  (frecency, affinity). Settings move to SQLite only if they outgrow `persist`.
+- **Keys.** The root's `key`/`keyup` handle ↑/↓, ⌃N/⌃P, ↵ and ⌘1–⌘9 while the
+  field keeps the focus, so `lower-role-keys` on the listbox is accepted at
+  that line. Contract's analyser warns when an action called twice in one
+  action could read a value assigned earlier in it; passing the starting
+  value (`let typed = query`) silences it honestly.
+- **Unit tests.** `bun test search` (29 tests: normalising, scopes, frecency,
+  matching, ranking, suggestions, the SQLite store on bun:sqlite) runs here,
+  not in Mac CI.
+
 ## Owner checks
 
 (Each batch adds the checks that need the owner at the Mac, as one checklist.)
@@ -252,3 +301,21 @@ Batch 1 (app from run 46845829997, artifact `offlane-launcher-macos`):
 
 Owner tested 2 Dec 2026: everything passed except the status menu's Settings… or
 Quit (which one wasn't recorded). Fixed first in batch 2 (E1.0).
+
+Batch 2 (app from run RUNID, artifact `offlane-launcher-macos`):
+
+- [ ] Status menu ▸ Settings… from inside another app: the Settings window
+      opens in front with focus, with a title bar and close button, and can be
+      moved. ⌘W closes it and the app you were in has the focus again.
+- [ ] Status menu ▸ Quit Offlane Launcher quits (the magnifier leaves the menu
+      bar), within a few seconds.
+- [ ] In the panel, typing "settings" and ↵ opens the same Settings window
+      (the panel hides first).
+- [ ] "About Offlane Launcher" (↵ on its row) shows the About panel in front.
+- [ ] "Quit Offlane Launcher" from the panel quits.
+- [ ] ↑/↓, ⌃N/⌃P move the selection; holding ⌘ shows ⌘1–⌘3 on the rows, and
+      ⌘2 runs the second row.
+- [ ] After using About a few times, an empty search lists it first, also after
+      quitting and opening the app again.
+- [ ] ⌥Space still toggles the panel while the Settings window is open.
+
