@@ -113,6 +113,9 @@ component Launcher
   action hand(what: string)
     command = what
     commands = commands + 1
+  // The hidden link's press: the search is already cleared by then.
+  action handed
+    selected = 0
   action key(k: string, e: KeyboardEvent)
     let current = selected
     let typed = query
@@ -184,7 +187,8 @@ component Launcher
           button href="/settings" target="settings" aria-keyshortcuts="Meta+," testId="tray-settings"
             text "Settings…"
         // The command hatch's hands: a press of this link is Settings…
-        link hatch="command" data-command=command data-runs=commands.toString() href="/settings" target="settings"
+        // A hatch's click() needs a `press` on its node; the link is then followed as well.
+        link hatch="command" data-command=command data-runs=commands.toString() href="/settings" target="settings" press=handed
           aria-hidden=true position="absolute" width=0 height=0 overflow="hidden" testId="command"
       for e in stack(nav) key=e.id
         if e.name == "home"
