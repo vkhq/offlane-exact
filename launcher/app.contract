@@ -23,6 +23,9 @@ shape Row
   action: string
   run: string
 
+shape Reply
+  ok: bool
+
 routes nav
   home "/"
     settings "/settings"
@@ -37,6 +40,8 @@ component Launcher
   derive panel = mac and page.name == "main"
   resource shortcut = globalShortcut(id="toggle", keys=hotkey) when panel as shape GlobalShortcut else empty(id="toggle", keys="", registered=false)
   resource rows = results(query) as shape Row[] else empty()
+  // A use of a row: what it learns ranks it (and suggests it) next time.
+  mutation used as shape Reply refreshes rows
   // Whether the panel's hotkey is registered, kept where Settings' window reads it too.
   state hotkeyOn = false persist
   // Whether the panel is up: what the app last did to its window, while the
@@ -79,20 +84,23 @@ component Launcher
     query = ""
     selected = 0
     hideWindow()
-  // Runs the row at `i`: its first action.
-  action runAt(i: number)
+  // Runs the row at `i`, `typed` being what was typed: its first action.
+  action runAt(i: number, typed: string)
     match rows.at(i)
       case some(r)
+        send used = recordUse(r.id, typed)
         run(r.run)
       case none
         selected = 0
+  // As a launcher does, the panel goes once a row has run, its search cleared.
   action run(what: string)
+    query = ""
+    selected = 0
+    if panel
+      up = false
+      hideWindow()
     if what == "open-settings"
       if panel
-        up = false
-        query = ""
-        selected = 0
-        hideWindow()
         hand("settings")
       else
         nav = go(nav, "/settings")
@@ -107,6 +115,7 @@ component Launcher
     commands = commands + 1
   action key(k: string, e: KeyboardEvent)
     let current = selected
+    let typed = query
     if k == "Escape"
       if query != ""
         query = ""
@@ -135,7 +144,7 @@ component Launcher
     let enter = k == "Enter" and not e.metaKey and not e.altKey and not e.ctrlKey
     let numbered = e.metaKey and not e.ctrlKey and not e.altKey and k.length == 1 and "123456789".includes(k)
     if enter or numbered
-      runAt(enter ? current : "123456789".indexOf(k))
+      runAt(enter ? current : "123456789".indexOf(k), typed)
       preventDefault()
     // ⌘ held alone: the first nine rows show their keys.
     metaHeld = k == "Meta"
@@ -191,7 +200,7 @@ component Launcher
               // exact-accept lower-role-keys
               column role="listbox" aria-label="Results" testId="results"
                 for r, i in rows key=r.id
-                  row role="option" aria-selected=(i == selected) press=runAt(i) id=`option-${i}` height=38 padding="0 8px" gap=12 align-items="center"
+                  row role="option" aria-selected=(i == selected) press=runAt(i, query) id=`option-${i}` height=38 padding="0 8px" gap=12 align-items="center"
                     border-radius=10 background-color=(i == selected ? "-exact-tertiary-fill" : "transparent")
                     testId=`row-${r.id}`
                     image r.icon aria-hidden=true font-size=18 color="-exact-secondary-label" width=22

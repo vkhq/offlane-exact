@@ -108,6 +108,54 @@ test "⌘ and a number run that row; ⌘ held shows the numbers" on web
   clock data
   expect state command == "quit"
 
+test "with nothing typed, what is used most comes first"
+  clock data
+  expect state rows.0.id == "command:settings"
+  type "search" "about"
+  clock data
+  type "search" key "Enter"
+  clock data
+  type "search" "about"
+  clock data
+  type "search" key "Enter"
+  clock data
+  type "search" ""
+  clock data
+  expect state rows.0.id == "command:about"
+  expect state rows.1.id == "command:settings"
+
+test "use is kept across launches"
+  type "search" "about"
+  clock data
+  type "search" key "Enter"
+  clock data
+  reload
+  clock data
+  expect state rows.0.id == "command:about"
+
+test "a query that keeps leading to the same row learns it"
+  type "search" "o"
+  clock data
+  expect state rows.0.id == "command:settings"
+  expect state rows.1.id == "command:about"
+  type "search" key "ArrowDown"
+  type "search" key "Enter"
+  clock data
+  expect state query == ""
+  type "search" "o"
+  clock data
+  type "search" key "ArrowDown"
+  type "search" key "Enter"
+  clock data
+  type "search" "o"
+  clock data
+  type "search" key "ArrowDown"
+  type "search" key "Enter"
+  clock data
+  type "search" "o"
+  clock data
+  expect state rows.0.id == "command:about"
+
 test "Open Settings runs from its row; on the web it opens in place" on web
   tap "row-command:settings"
   clock data
