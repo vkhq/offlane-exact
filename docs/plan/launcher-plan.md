@@ -276,6 +276,13 @@ Batch 2 (E1.0–E1.4), 2 Dec 2026. Mac run RUNID (see the batch's report).
   that line. Contract's analyser warns when an action called twice in one
   action could read a value assigned earlier in it; passing the starting
   value (`let typed = query`) silences it honestly.
+- **Agent quirks met in Mac CI.** A `tap` on a row whose action calls
+  `hideWindow()` ends the drive of that window ("the window closed"); the same
+  run by ↵ doesn't, so the Mac tests run rows by keys. Each window has its own
+  clock: a `task … after(1, …)` in `main` runs only once `main`'s clock moves,
+  so a test moves it before reading the result from Settings' window. The first
+  Mac run (46864866670) failed only on these two; ranking with fuzzysort and
+  accent folding passed on Hermes.
 - **Unit tests.** `bun test search` (29 tests: normalising, scopes, frecency,
   matching, ranking, suggestions, the SQLite store on bun:sqlite) runs here,
   not in Mac CI.
