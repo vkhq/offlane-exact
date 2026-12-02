@@ -1,18 +1,18 @@
 # Builds the launcher's macOS app on a GitHub-hosted Mac, runs its tests there,
 # and uploads the .app as a zip (artifact "offlane-launcher-macos"), for
 # scripts/get-mac-build.sh to fetch. Started by hand or by a cloud session:
-#   gh workflow run mac.yml --ref <branch>
-# A Mac minute counts as ten Linux minutes against the account's Actions quota,
-# so this runs only when asked.
+#   gh workflow run mac.yml --ref <branch>               (just the app)
+#   gh workflow run mac.yml --ref <branch> -f tests=true (tests first)
+# Free on this public repo; still manual, since a cold run takes about an hour.
 name: mac
 
 on:
   workflow_dispatch:
     inputs:
       tests:
-        description: Run the launcher's tests on macOS first
+        description: Run the launcher's tests on macOS first (a second, debug build of Exact; about 25 minutes more when cold)
         type: boolean
-        default: true
+        default: false
 
 concurrency:
   group: mac-${{ github.ref }}

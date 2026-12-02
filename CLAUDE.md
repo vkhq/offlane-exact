@@ -55,11 +55,11 @@ The cloud is Linux. It cannot build or run the macOS app.
   Swift modules) answer "unsupported" on these hosts. Keep the rest of the app
   working there. Write tests for Mac-only behaviour as `test "…" on macos`.
 - **On the Mac, through CI:** push the branch, then
-  `gh workflow run mac.yml --ref <branch>`. Watch it with
+  `gh workflow run mac.yml --ref <branch> -f tests=true`. Watch it with
   `gh run list --workflow mac.yml --branch <branch> --limit 1` and
   `gh run view <id> --log-failed` (REST only; `gh pr`/`gh issue` don't work here).
-  The run compiles the Swift, runs `test macos` and uploads the .app. A Mac
-  build costs real Actions minutes, so run it once per batch, plus once per fix.
+  The run compiles the Swift, runs `test macos` and uploads the .app. It takes
+  about an hour cold and less with its cache, so run it once per batch, plus once per fix.
 - **Only the owner:** anything that needs a person at the Mac (pressing the hotkey
   over other apps, Accessibility permission, pasting into other apps, login).
   Add each to the "Owner checks" list at the end of the plan. Don't stop to ask.

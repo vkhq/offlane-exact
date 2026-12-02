@@ -11,7 +11,7 @@ Start a session on this repo with:
 2. Do the batch's steps in order. For each step: build it, write or extend its
    tests, and run `contract build`, `test web` and `test linux`. Commit it.
 3. When the batch's steps are done, push and run the Mac build:
-   `gh workflow run mac.yml --ref <your branch>`. Wait for it. Check its status
+   `gh workflow run mac.yml --ref <your branch> -f tests=true`. Wait for it. Check its status
    every 5–10 minutes, not in a tight loop. A first build takes 30–60 minutes.
    If it fails, read `gh run view <id> --log-failed`, fix, push and run it again.
    Stop after three failed rounds and write down what is left.
