@@ -31,7 +31,10 @@ component Launcher
   resource shortcut = globalShortcut(id="toggle", keys=hotkey) when mac as shape GlobalShortcut else empty(id="toggle", keys="", registered=false)
   resource rows = results(query) as shape Row[] else empty()
   derive mac = page.platform == "macos"
-  derive shown = page.visibilityState == "visible"
+  // Whether the panel is up: what the app last did to its window, while the
+  // system still shows it (a close by ⌘W also hides it).
+  state up = false
+  derive shown = up and page.visibilityState == "visible"
   derive chosen = rows.at(selected)
 
   action follow(url: string)
@@ -43,19 +46,23 @@ component Launcher
   // when it is up and has them.
   action toggle(id: string)
     if shown and page.hasFocus
+      up = false
       query = ""
       selected = 0
       hideWindow()
     else
+      up = true
       setWindowAlwaysOnTop(true)
       focus()
       focus("search")
   action open
+    up = true
     if mac
       setWindowAlwaysOnTop(true)
     focus()
     focus("search")
   action hidePanel
+    up = false
     query = ""
     selected = 0
     hideWindow()
@@ -66,6 +73,7 @@ component Launcher
         selected = 0
       else
         if mac
+          up = false
           query = ""
           hideWindow()
       preventDefault()
@@ -82,7 +90,7 @@ component Launcher
         column id="tray-menu" popover="auto" role="menu" aria-label="Offlane Launcher"
           button press=open testId="tray-open"
             text "Open Launcher"
-          button href="/settings" aria-keyshortcuts="Meta+," testId="tray-settings"
+          button href="/settings" target="settings" aria-keyshortcuts="Meta+," testId="tray-settings"
             text "Settings…"
       for e in stack(nav) key=e.id
         if e.name == "home"

@@ -61,7 +61,7 @@ jobs:
 
       # The panel as the agent sees it, light and dark, uploaded with the run.
       - name: Screenshots on macOS
-        if: ${{ inputs.tests }}
+        if: ${{ always() && inputs.tests }}
         continue-on-error: true
         working-directory: launcher
         run: |
@@ -74,7 +74,7 @@ jobs:
             state logs
 
       - uses: actions/upload-artifact@v4
-        if: ${{ inputs.tests }}
+        if: ${{ always() && inputs.tests }}
         continue-on-error: true
         with:
           name: offlane-launcher-screenshots

@@ -36,7 +36,7 @@ test "the status item's Open Launcher shows the panel" on macos
   tap "tray"
   tap "tray-open"
   clock data
-  expect state page.visibilityState == "visible"
+  expect state up == true
   expect focused "search"
 
 test "the hotkey hides the panel it shows, and shows it again" on macos
@@ -47,10 +47,10 @@ test "the hotkey hides the panel it shows, and shows it again" on macos
   expect state shortcut.registered == true
   tap listed globalShortcuts "toggle"
   clock data
-  expect state page.visibilityState == "hidden"
+  expect state up == false
   tap listed globalShortcuts "toggle"
   clock data
-  expect state page.visibilityState == "visible"
+  expect state up == true
 
 test "Esc with nothing typed hides the panel" on macos
   prefer has-focus true
@@ -59,7 +59,7 @@ test "Esc with nothing typed hides the panel" on macos
   clock data
   type "search" key "Escape"
   clock data
-  expect state page.visibilityState == "hidden"
+  expect state up == false
 
 test "another app taking the focus hides the panel" on macos
   prefer has-focus true
@@ -69,7 +69,7 @@ test "another app taking the focus hides the panel" on macos
   prefer has-focus false
   clock +1
   clock data
-  expect state page.visibilityState == "hidden"
+  expect state up == false
 
 test "the status item's Settings… opens the Settings window" on macos
   prefer has-focus true
