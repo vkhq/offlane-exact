@@ -19,7 +19,7 @@ Mac build can make. `[owner]` marks checks for the owner's hands, which go to
 | Batch | Steps |
 |---|---|
 | 1 | E0.1–E0.5 (foundations and the riskiest unknowns) |
-| 2 | E1.1–E1.4 (search core) |
+| 2 | E1.0 (batch 1's failed owner check), then E1.1–E1.4 (search core) |
 | 3 | E2.1–E2.3, E3.1–E3.3 (actions, settings, apps) |
 | 4 | E4.1–E4.3, E5.1–E5.4 (files, views) |
 | 5 | E6.1–E6.2, E7.1–E7.3 (background, clipboard history) |
@@ -63,6 +63,19 @@ Done when: web screenshots look right. Mac screenshot: CI
 `agent macos "screenshot …"` uploaded with the run, if possible. [mac]
 
 ## E1: Search core
+
+**E1.0 Fix the status menu (owner check failed).** On the owner's Mac (build from
+run 46845829997), the status menu's Settings… or Quit Offlane Launcher did not
+work; the report does not say which, so check and fix both. Likely causes: the
+app is an accessory, so a window it opens isn't brought forward and Settings may
+open behind the frontmost app (the Mac test hides this with `prefer has-focus
+true`); the Settings window runs the same root view, so it may also get its own
+status item, hotkey or blur-hide; Quit is the host's own item, so check how it
+meets `keepRunning`. Fix through the supported way first (recipes
+`settings-window`, `keyboard-and-focus`; a window hatch if needed).
+Done when: `on macos` tests open Settings from the status menu without
+`prefer has-focus true` and find its window in front with focus, and Quit ends
+the app. [mac] Owner: both menu items work from inside another app. [owner]
 
 **E1.1 Items and providers.** The item shape (id, title, subtitle, icon, kind,
 keywords, actions), plus a provider interface in `app.ts`. Built-in commands:
@@ -224,15 +237,18 @@ plus 5 `on macos`, screenshots uploaded, .app built.
 
 Batch 1 (app from run 46845829997, artifact `offlane-launcher-macos`):
 
-- [ ] Launching shows no Dock icon and no window, only the magnifier in the menu bar.
-- [ ] Status menu: Open Launcher shows the panel; Settings… opens a Settings
+- [x] Launching shows no Dock icon and no window, only the magnifier in the menu bar.
+- [ ] **Failed:** Status menu: Open Launcher shows the panel; Settings… opens a Settings
       window; Quit Offlane Launcher quits.
-- [ ] ⌥Space from inside another app shows the panel with the cursor in the
+- [x] ⌥Space from inside another app shows the panel with the cursor in the
       field; ⌥Space again hides it.
-- [ ] Esc with text clears it; Esc again hides the panel.
-- [ ] Clicking another app hides the panel.
-- [ ] After hiding, the app you were in has the focus again.
-- [ ] The panel shows over a full-screen app, and on another Space.
-- [ ] It has no title bar or traffic lights, can't be dragged, and is centred.
-- [ ] Light and dark look right, with the translucent popover material.
-- [ ] Whether ⌥Space clashes with anything on your Mac (input sources, other apps).
+- [x] Esc with text clears it; Esc again hides the panel.
+- [x] Clicking another app hides the panel.
+- [x] After hiding, the app you were in has the focus again.
+- [x] The panel shows over a full-screen app, and on another Space.
+- [x] It has no title bar or traffic lights, can't be dragged, and is centred.
+- [x] Light and dark look right, with the translucent popover material.
+- [x] Whether ⌥Space clashes with anything on your Mac (input sources, other apps).
+
+Owner tested 2 Dec 2026: everything passed except the status menu's Settings… or
+Quit (which one wasn't recorded). Fixed first in batch 2 (E1.0).
