@@ -59,6 +59,29 @@ jobs:
         working-directory: launcher
         run: ~/.bun-1.4.2/bin/bun exact.mjs test macos
 
+      # The panel as the agent sees it, light and dark, uploaded with the run.
+      - name: Screenshots on macOS
+        if: ${{ inputs.tests }}
+        continue-on-error: true
+        working-directory: launcher
+        run: |
+          mkdir -p ../screenshots
+          ~/.bun-1.4.2/bin/bun exact.mjs agent macos --chrome platform \
+            "prefer has-focus true" "tap tray" "tap tray-open" "clock data" \
+            "screenshot ../screenshots/mac-light.png window" \
+            "prefer color-scheme dark" "clock settle" "screenshot ../screenshots/mac-dark.png window" \
+            "type search q" "clock data" "screenshot ../screenshots/mac-typed.png window" \
+            state logs
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.tests }}
+        continue-on-error: true
+        with:
+          name: offlane-launcher-screenshots
+          path: screenshots/
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Build the app
         id: build
         working-directory: launcher
