@@ -183,6 +183,8 @@ test "Open Settings from the panel hides it and opens Settings' own window" on m
   clock data
   expect state up == false
   expect state command == "settings"
+  clock +1
+  clock data
   session settings
   expect tree has "settings-hotkey"
 

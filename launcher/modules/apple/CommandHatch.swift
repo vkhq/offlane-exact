@@ -1,7 +1,9 @@
 // The `command` hatch on Apple: what the launcher's commands need of AppKit.
 // The view marks a hidden link to Settings with hatch="command"; each time
 // its `data-runs` moves on, the command in `data-command` runs:
-//   settings  presses the link, which opens (or brings forward) Settings' window
+//   settings  runs the app menu's ⌘, item (the status menu's Settings…, which
+//             opens or brings forward Settings' window); a hatch's click() is
+//             refused on a link with no press handler, so it is only the fallback
 //   about     the standard About panel, in front
 //   quit      the app quits, as its status menu's Quit does
 #if os(macOS)
@@ -20,7 +22,13 @@ func commandHatch(_ element: ExactElement) {
     element.diagnostics.log("command \(command)")
     switch command {
     case "settings":
-        element.click()
+        if let (menu, index) = settingsItem(in: NSApp.mainMenu) {
+            element.diagnostics.log("command settings: menu item \(menu.items[index].title)")
+            menu.performActionForItem(at: index)
+        } else {
+            element.diagnostics.log("command settings: no ⌘, item; clicking the link")
+            element.click()
+        }
     case "about":
         if #available(macOS 14.0, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
         NSApp.orderFrontStandardAboutPanel(nil)
@@ -33,6 +41,19 @@ func commandHatch(_ element: ExactElement) {
 
 func commandHatchEnded(_ element: ExactElement) {
     acted[ObjectIdentifier(element)] = nil
+}
+
+/// The enabled ⌘, item in a menu or its submenus, with its index there.
+private func settingsItem(in menu: NSMenu?) -> (NSMenu, Int)? {
+    guard let menu else { return nil }
+    for (index, item) in menu.items.enumerated() {
+        if item.keyEquivalent == ",", item.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask) == .command,
+           item.action != nil {
+            return (menu, index)
+        }
+        if let found = settingsItem(in: item.submenu) { return found }
+    }
+    return nil
 }
 #else
 func commandHatch(_ element: ExactElement) {}
