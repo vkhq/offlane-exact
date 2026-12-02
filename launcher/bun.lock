@@ -1,0 +1,15 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "launcher",
+      "dependencies": {
+        "@exact/global-shortcuts": "file:.exact/checkout/packages/global-shortcuts",
+      },
+    },
+  },
+  "packages": {
+    "@exact/global-shortcuts": ["@exact/global-shortcuts@file:.exact/checkout/packages/global-shortcuts", {}],
+  }
+}

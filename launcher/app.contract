@@ -1,24 +1,127 @@
-// Offlane Launcher: the view. app.ts answers what it asks for. Colours, fonts,
-// sizes and the safe area are left unsaid, so each platform supplies its own:
-// the header is the navigation bar, its heading the title, its button a bar item.
-shape Greeting
-  text: string
+// Offlane Launcher: the view. app.ts answers what it asks for.
+//
+// On the Mac the app's one window is the launcher's panel: the app is an
+// accessory (no Dock tile, no window at launch), the hotkey and the status
+// item show it, and it hides on Esc or when another app takes the focus.
+// Colours, fonts and materials name the platform's roles.
+use globalShortcut, globalshortcut, GlobalShortcut from "@exact/global-shortcuts"
+
+shape Page
+  platform: string
+  visibilityState: string
+  hasFocus: bool
+
+shape Row
+  id: string
+  title: string
+  subtitle: string
+  icon: string
+  kind: string
+  action: string
 
 routes nav
   home "/"
+    settings "/settings"
 
 component Launcher
-  resource greeting = greeting("Offlane Launcher") as shape Greeting
-  state liked = false
-  action like
-    liked = not liked
+  state query = ""
+  state selected = 0
+  state hotkey = "Alt+Space" persist
+  resource page = exactPage() as shape Page
+  resource shortcut = globalShortcut(id="toggle", keys=hotkey) when mac as shape GlobalShortcut else empty(id="toggle", keys="", registered=false)
+  resource rows = results(query) as shape Row[] else empty()
+  derive mac = page.platform == "macos"
+  derive shown = page.visibilityState == "visible"
+  derive chosen = rows.at(selected)
+
+  action follow(url: string)
+    nav = go(nav, url)
+  action edit(v: string)
+    query = v
+    selected = 0
+  // The hotkey: shows the panel with the keys in its field, or hides it
+  // when it is up and has them.
+  action toggle(id: string)
+    if shown and page.hasFocus
+      query = ""
+      selected = 0
+      hideWindow()
+    else
+      setWindowAlwaysOnTop(true)
+      focus()
+      focus("search")
+  action open
+    if mac
+      setWindowAlwaysOnTop(true)
+    focus()
+    focus("search")
+  action hidePanel
+    query = ""
+    selected = 0
+    hideWindow()
+  action key(k: string, e: KeyboardEvent)
+    if k == "Escape"
+      if query != ""
+        query = ""
+        selected = 0
+      else
+        if mac
+          query = ""
+          hideWindow()
+      preventDefault()
+
+  // Another app took the focus: the panel goes, as a panel does.
+  task blurHide when mac and shown and not page.hasFocus
+    after(1, hidePanel)
+
   view
-    main testId="root" navigationKey=`${top(nav).id}` width="100%" height="100%"
+    main testId="root" navigationKey=`${top(nav).id}` navigate=follow globalshortcut=toggle key=key width="100%" height="100%" backgroundMaterial="popover"
+      if mac
+        button -exact-menu="status" aria-label="Offlane Launcher" popovertarget="tray-menu" testId="tray"
+          image "symbol:search"
+        column id="tray-menu" popover="auto" role="menu" aria-label="Offlane Launcher"
+          button press=open testId="tray-open"
+            text "Open Launcher"
+          button href="/settings" aria-keyshortcuts="Meta+," testId="tray-settings"
+            text "Settings…"
       for e in stack(nav) key=e.id
-        column navigationKey=`${e.id}` navigationScroll="content" position="absolute" inset=0 display="flex" flex-direction="column"
-          header display="flex" align-items="center"
-            text "Offlane Launcher" role="heading" aria-level=1 flex=1
-            button press=like aria-label=(liked ? "Unlike" : "Like") testId="like"
-              image (liked ? "symbol:heart-fill" : "symbol:heart")
-          scroll id="content" flex=1 min-height=0 padding=16
-            text greeting.text testId="greeting"
+        if e.name == "home"
+          column navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 display="flex" flex-direction="column"
+            row height=64 padding="0 16px" gap=12 align-items="center" flex-shrink=0
+              image "symbol:search" aria-hidden=true font-size=22 color="-exact-tertiary-label"
+              input id="search" value=query input=edit autofocus=true border="none" outline="none" flex=1 min-width=0
+                font-size=17 font-weight=500 placeholder="Search for apps and commands…"
+                aria-label="Search" testId="search"
+            hr margin=0 color="-exact-separator"
+            scroll id="results" flex=1 min-height=0 padding="4px 8px"
+              column role="listbox" aria-label="Results" testId="results"
+                for r, i in rows key=r.id
+                  row role="option" aria-selected=(i == selected) height=38 padding="0 8px" gap=12 align-items="center"
+                    border-radius=10 background-color=(i == selected ? "-exact-tertiary-fill" : "transparent")
+                    testId=`row-${r.id}`
+                    image r.icon aria-hidden=true font-size=18 color="-exact-secondary-label" width=22
+                    text r.title font-size=13 font-weight=500 flex-shrink=0 testId=`title-${r.id}`
+                    text r.subtitle font-size=13 color="-exact-secondary-label" flex=1 min-width=0 text-overflow="ellipsis" white-space="nowrap" overflow="hidden"
+                    text r.kind font-size=13 color="-exact-secondary-label" flex-shrink=0
+                if rows.length == 0
+                  text "No results" font-size=13 font-weight=500 color="-exact-secondary-label" text-align="center" padding="12px 0 24px" testId="empty"
+            hr margin=0 color="-exact-separator"
+            row height=40 padding="0 12px" gap=8 align-items="center" justify-content="flex-end" flex-shrink=0 testId="footer"
+              match chosen
+                case some(r)
+                  text r.action font-size=12 font-weight=500 testId="footer-action"
+                  text "↵" font-size=11 color="-exact-secondary-label" padding="0 4px" border="1px solid -exact-separator" border-radius=5 aria-label="Return"
+                  text "|" color="-exact-separator" aria-hidden=true
+                case none
+                  text "" testId="footer-action"
+              text "Actions" font-size=12 color="-exact-secondary-label"
+              text "⌘" font-size=11 color="-exact-secondary-label" padding="0 4px" border="1px solid -exact-separator" border-radius=5 aria-label="Command"
+              text "K" font-size=11 color="-exact-secondary-label" padding="0 4px" border="1px solid -exact-separator" border-radius=5
+        if e.name == "settings"
+          column navigationKey=`${e.id}` position="absolute" inset=0 padding=20 gap=12
+            header display="flex" align-items="center"
+              text "General" role="heading" aria-level=1 flex=1
+            row gap=8 align-items="center"
+              text "Launcher hotkey" flex=1
+              text formatShortcut(hotkey) testId="settings-hotkey"
+            text (shortcut.registered ? "The hotkey is on." : "The hotkey isn't available here.") font="-exact-footnote" color="-exact-secondary-label" testId="settings-hotkey-state"

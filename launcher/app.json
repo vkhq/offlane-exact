@@ -3,9 +3,13 @@
     "web": {},
     "macos": {
       "minimumOS": "14.0",
+      "activationPolicy": "accessory",
       "window": {
-        "width": 900,
-        "height": 700
+        "width": 750,
+        "height": 475,
+        "minWidth": 560,
+        "minHeight": 320,
+        "keepRunning": true
       }
     },
     "linux": {}

@@ -1,7 +1,81 @@
-test "the greeting loads"
-  expect tree has "root"
-  expect text "greeting" == "Hello from Offlane Launcher."
+test "the panel opens on an empty search field over every row"
+  expect tree has "search"
+  expect text "search" == ""
+  expect tree has "row-settings"
+  expect tree has "row-about"
+  expect tree has "row-quit"
+  expect text "footer-action" == "Open"
 
-test "the header's button likes it"
-  tap "like"
-  expect state liked == true
+test "typing narrows the rows, and the footer follows the selected one"
+  type "search" "quit"
+  clock data
+  expect tree missing "row-settings"
+  expect tree has "row-quit"
+  expect text "footer-action" == "Quit"
+
+test "a search with no match says so"
+  type "search" "zzz"
+  clock data
+  expect tree has "empty"
+  expect text "footer-action" == ""
+
+test "Esc clears what is typed first"
+  type "search" "quit"
+  clock data
+  type "search" key "Escape"
+  clock data
+  expect state query == ""
+  expect tree has "row-settings"
+
+test "the status item and the hotkey are the Mac's alone" on web, linux
+  expect tree missing "tray"
+  expect state shortcut.registered == false
+
+test "the status item's Open Launcher shows the panel" on macos
+  prefer has-focus true
+  tap "tray"
+  tap "tray-open"
+  clock data
+  expect state page.visibilityState == "visible"
+  expect focused "search"
+
+test "the hotkey hides the panel it shows, and shows it again" on macos
+  prefer has-focus true
+  tap "tray"
+  tap "tray-open"
+  clock data
+  expect state shortcut.registered == true
+  tap listed globalShortcuts "toggle"
+  clock data
+  expect state page.visibilityState == "hidden"
+  tap listed globalShortcuts "toggle"
+  clock data
+  expect state page.visibilityState == "visible"
+
+test "Esc with nothing typed hides the panel" on macos
+  prefer has-focus true
+  tap "tray"
+  tap "tray-open"
+  clock data
+  type "search" key "Escape"
+  clock data
+  expect state page.visibilityState == "hidden"
+
+test "another app taking the focus hides the panel" on macos
+  prefer has-focus true
+  tap "tray"
+  tap "tray-open"
+  clock data
+  prefer has-focus false
+  clock +1
+  clock data
+  expect state page.visibilityState == "hidden"
+
+test "the status item's Settings… opens the Settings window" on macos
+  prefer has-focus true
+  tap "tray"
+  tap "tray-settings"
+  clock data
+  session settings
+  expect tree has "settings-hotkey"
+  expect text "settings-hotkey-state" == "The hotkey is on."
