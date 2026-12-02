@@ -78,6 +78,10 @@ Done when: `on macos` tests open Settings from the status menu without
 `prefer has-focus true` and find its window in front with focus, and Quit ends
 the app. [mac] Owner: both menu items work from inside another app. [owner]
 
+  Not yet on the Mac: **Open Settings from the panel** (its row, by ↵) hides the
+  panel but opens no window; see "Open Settings from the panel" under Exact
+  findings. The status menu's Settings… works.
+
 - [x] **E1.1 Items and providers.** The item shape (id, title, subtitle, icon, kind,
 keywords, actions), plus a provider interface in `app.ts`. Built-in commands:
 Open Settings, Quit, About.
@@ -232,7 +236,9 @@ plus 5 `on macos`, screenshots uploaded, .app built.
 - **Warning kept.** `lower-role-keys` on the results listbox: arrow keys come with
   keyboard navigation in the search core batch.
 
-Batch 2 (E1.0–E1.4), 2 Dec 2026. Mac run RUNID (see the batch's report).
+Batch 2 (E1.0–E1.4), 2 Dec 2026, finished in a follow-up session with the ⌃Space
+change. Mac runs 46870052323 (batch 2's last) and 46884601052 (the follow-up's
+last): 26 `on macos`/shared tests pass, one fails (Open Settings from the panel).
 
 - **Status menu (E1.0): the cause.** Every window's session runs the app's
   hatches and its whole root. So the Settings window got the window hatch
@@ -288,6 +294,38 @@ Batch 2 (E1.0–E1.4), 2 Dec 2026. Mac run RUNID (see the batch's report).
   matching, ranking, suggestions, the SQLite store on bun:sqlite) runs here,
   not in Mac CI.
 
+
+Batch 2 follow-up (default hotkey ⌃Space), 2 Dec 2026.
+
+- **⌃Space.** `globalShortcut(keys="Control+Space")` reports `registered: true`
+  on the CI Mac (runs 46874888556 and later), and the hotkey tests pass with it.
+  Carbon's `RegisterEventHotKey` fails only on another hot key registration
+  (`in-use`), not on a system shortcut, so macOS's "Select the previous input
+  source" (⌃Space) can still take the keys first while `registered` is true:
+  an owner check. If registration does fail, Settings shows "The hotkey isn't
+  available here." (`hotkeyOn`).
+- **Moving a kept default.** A `persist` state keeps what an old build stored,
+  so changing a default doesn't reach existing installs. A second `persist`
+  flag (`hotkeyMoved`) and a `task … when not hotkeyMoved` move a kept
+  "Alt+Space" to "Control+Space" once; until the task runs, `derive hotkeyChord`
+  already reads ⌃Space, so ⌥Space is never registered. Tests seed the store
+  with `stored hotkey "Alt+Space"`.
+- **Open Settings from the panel: not possible from a hatch (unsolved).**
+  Batch 2's command hatch `click()`s a hidden `link href="/settings"
+  target="settings"`. The host refuses it: `ExactElement.click()` acts only on
+  a node with a `press` handler (`host/apple/Sources/ExactNativeViews/ElementHatches.swift`,
+  `act`), and a link with `press` runs `press` instead of following `href`.
+  Tried and failed on the CI Mac, as the logs show: (1) running the app
+  menu's ⌘, item: an accessory app's main menu has none; (2) marking the
+  status menu's Settings… row with the hatch to run its `NSMenuItem`: a menu
+  row's hatch gets no platform object (`platform` is nil). Contract has no
+  action that opens a named window. Left for the next batch: ask whether
+  Exact can open a `target` window from an action or let a hatch follow a
+  link; meanwhile, the Open Settings row could be a real `button
+  href="/settings" target="settings"` so a click on it works (↵ would still
+  not). `mac.yml`'s screenshot step now also drives this path and prints
+  `state logs`.
+
 ## Owner checks
 
 (Each batch adds the checks that need the owner at the Mac, as one checklist.)
@@ -311,7 +349,8 @@ Batch 1 (app from run 46845829997, artifact `offlane-launcher-macos`):
 Owner tested 2 Dec 2026: everything passed except the status menu's Settings… or
 Quit (which one wasn't recorded). Fixed first in batch 2 (E1.0).
 
-Batch 2 (app from run RUNID, artifact `offlane-launcher-macos`):
+Batch 2 (app from the next green Mac run, artifact `offlane-launcher-macos`; the
+last runs failed one test, so they built no app):
 
 - [ ] Status menu ▸ Settings… from inside another app: the Settings window
       opens in front with focus, with a title bar and close button, and can be
@@ -319,7 +358,7 @@ Batch 2 (app from run RUNID, artifact `offlane-launcher-macos`):
 - [ ] Status menu ▸ Quit Offlane Launcher quits (the magnifier leaves the menu
       bar), within a few seconds.
 - [ ] In the panel, typing "settings" and ↵ opens the same Settings window
-      (the panel hides first).
+      (the panel hides first). **Known not to work yet** (Exact findings).
 - [ ] "About Offlane Launcher" (↵ on its row) shows the About panel in front.
 - [ ] "Quit Offlane Launcher" from the panel quits.
 - [ ] ↑/↓, ⌃N/⌃P move the selection; holding ⌘ shows ⌘1–⌘3 on the rows, and

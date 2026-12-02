@@ -192,7 +192,7 @@ component Launcher
         column id="tray-menu" popover="auto" role="menu" aria-label="Offlane Launcher"
           button press=open testId="tray-open"
             text "Open Launcher"
-          button hatch="command" href="/settings" target="settings" aria-keyshortcuts="Meta+," testId="tray-settings"
+          button href="/settings" target="settings" aria-keyshortcuts="Meta+," testId="tray-settings"
             text "Settings…"
         // The command hatch's hands: a press of this link is Settings…
         link hatch="command" data-command=command data-runs=commands.toString() href="/settings" target="settings"
