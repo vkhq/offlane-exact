@@ -1,0 +1,9 @@
+# gitleaks' own rules, and Exact's vendored tree: third-party code at the
+# commit in EXACT_PIN, never edited here, whose test fixtures and docs hold
+# sample keys that aren't secrets.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Vendored Exact (see EXACT_PIN)"
+paths = ['''^exact/''']
